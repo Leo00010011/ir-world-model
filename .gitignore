@@ -39,3 +39,4 @@ Thumbs.db
 /feature_extraction/
 outputs/*
 checkpoints/*
+data/*
