@@ -23,10 +23,17 @@
 #                       frames with a detection >= t), overall and _<class>, for t in kaist.fp_thresholds
 #   Frames whose only boxes are ignore regions are in neither subset (they stay in <set>/*).
 #   The best val/AP checkpoint is kept (+ last.ckpt) and exported as the frozen head.
+# Variants (user, 2026-11-30), against the memorisation of the 2026-11-27 heads:
+#   kaist_dinopca_aug_<rgb|ir>    kaist_regime=augreg: data.augment on, wd 0.05, dropout 0.1, 3 encoder
+#                                 layers, 300 queries; from scratch
+#   kaist_dinopca_augpt_<rgb|ir>  the same, head initialised from the FLIR v2 head det_rgb / det_ir
+#                                 (pretrained.name; FLIR person -> person, bike -> cyclist)
+#   Launch all four: bash slurm/train_kaist_augreg.sh ctcomp3
 defaults:
   - irwm_base
   - _self_
-  - kaist: ???             # kaist_dinopca_<rgb|ir>; it overrides the values below
+  - kaist_regime: baseline # baseline (2026-11-27 recipe) | augreg; the head files pick it
+  - kaist: ???             # kaist_dinopca[_aug|_augpt]_<rgb|ir>; it overrides the values below
 
 hydra:
   searchpath:
@@ -48,6 +55,16 @@ data:
   num_workers: ${cluster.num_workers}
   flip_p: 0.5
   empty_ratio: 0.25        # empty frames per epoch / positive frames; 0 = drop them (F8/F18), all = keep every one
+  augment:                 # train frames only, after the flip (irwm.data.augment); val is never augmented
+    enabled: false         # kaist_regime=augreg turns it on
+    scale_range: [0.8, 1.5]  # resize factor of the 448x560 input: >1 zoom in + random crop, <1 zoom out + pad
+    min_visible: 0.25      # a box is kept if >= 25 % of its scaled area stays in the frame
+    rgb: {brightness: 0.3, contrast: 0.3, saturation: 0.3, hue: 0.02}
+    thermal: {brightness: 0.2, contrast: 0.3, gamma: [0.7, 1.4]}
+
+pretrained:                # initial head weights (irwm.detection.pretrained); null = from scratch
+  name: null               # a frozen head of $IRWM_CKPT_ROOT/detection/frozen/ (det_rgb, det_ir)
+  class_map: [0, 1]        # KAIST class k <- source class class_map[k]; FLIR v2: person = 0, bike = 1
 
 optim:                     # F8 AdamW (detrex common/optim.py)
   lr: 1.0e-4

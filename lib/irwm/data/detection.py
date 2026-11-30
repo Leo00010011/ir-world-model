@@ -10,7 +10,9 @@ default), with its 6-class boxes mapped into the encoder input as xyxy pixels by
   in val mAP (``FlirSplit.to_coco_gt``, F2).
 - **Empty frames** (no kept box after the crop mapping) are dropped from train, as detrex's
   ``filter_empty=True`` does, and kept in val.
-- **Augmentation:** horizontal flip only, on the preprocessed image before the encoder.
+- **Augmentation:** horizontal flip, on the preprocessed image before the encoder. KAIST heads may add
+  ``augment`` (``irwm.data.augment.DetectionAugment``: photometric + scale jitter, 2026-11-30), applied
+  after the flip; without it (the default) items are unchanged.
 
 Frame selection uses metadata only (``Preprocess.geometry``), so no image is decoded in ``__init__``.
 
@@ -21,7 +23,7 @@ loads aligned train / aligned val (person + car, no ignore regions). FLIR v2 beh
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import lightning as L
@@ -49,12 +51,14 @@ class FlirDetectionDataset(Dataset):
     """
 
     def __init__(self, split: FlirSplit, *, policy: Policy = "native", flip_p: float = 0.0,
-                 filter_empty: bool = False, image_ids: Sequence[int] | None = None) -> None:
+                 filter_empty: bool = False, image_ids: Sequence[int] | None = None,
+                 augment: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], tuple] | None = None) -> None:
         if not 0.0 <= flip_p <= 1.0:
             raise ValueError(f"flip_p must be in [0, 1], got {flip_p}")
         self.split = split
         self.policy = policy
         self.flip_p = flip_p
+        self.augment = augment  # train only; ``geometry`` then describes the un-augmented mapping
         self.preprocess = Preprocess(policy, split.modality)
         image_dataset = getattr(split, "image_dataset", None)
         # decoding + mode/size checks (F2 / F16), no transform
@@ -98,6 +102,8 @@ class FlirDetectionDataset(Dataset):
             width = image.shape[-1]
             image = image.flip(-1)
             boxes = torch.stack([width - boxes[:, 2], boxes[:, 1], width - boxes[:, 0], boxes[:, 3]], dim=1)
+        if self.augment is not None:
+            image, boxes, labels = self.augment(image, boxes, labels)
         return {"image": image, "boxes": boxes, "labels": labels, "image_id": item["image_id"],
                 "geometry": geometry, "flipped": flipped}
 
@@ -252,6 +258,8 @@ class KaistDetectionDataModule(FlirDetectionDataModule):
     - ``occlusion_variants`` (``{name: levels}``, default ``OCCLUSION_LEVELS``) builds the extra GTs
       ``val_variants`` / ``train_eval_variants``: only person boxes at those occlusion levels are GT.
     - ``val_split="train"`` with ``val_image_ids`` validates on train frames (smoke / overfit mode).
+    - ``augment`` (2026-11-30; default ``None``): a ``DetectionAugment`` applied to train items only
+      (after the flip). Val and the train subset are never augmented.
     - **Frame subsets (user, 2026-11-28)** for val and the train subset: ``nonempty`` = frames with
       ≥ 1 person/cyclist box (``val_subsets``: its own GT, scored with AP) and ``empty`` = frames with
       no box at all (``val_negatives``: scored with FPPI), the same definition as the training negatives.
@@ -269,8 +277,9 @@ class KaistDetectionDataModule(FlirDetectionDataModule):
 
     def __init__(self, *, root=None, paired_root=None, val_stride: int = 1, train_eval_stride: int | None = None,
                  occlusion_variants: dict[str, Sequence[int]] | None = None, empty_ratio: EmptyRatio = 0.25,
-                 seed: int = 0, **kwargs) -> None:
+                 seed: int = 0, augment: Callable | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
+        self.augment = augment
         from irwm.data.kaist import OCCLUSION_LEVELS
 
         n_empty_per_epoch(empty_ratio, 0, 0)  # validates the value
@@ -354,13 +363,15 @@ class KaistDetectionDataModule(FlirDetectionDataModule):
         n_empty = n_empty_per_epoch(self.empty_ratio, len(positive), len(empty))
         if n_empty == 0:  # no negatives: exactly the F8/F18 dataset (empty frames filtered out)
             self.train_set = FlirDetectionDataset(train_split, policy=self.policy, flip_p=self.flip_p,
-                                                  filter_empty=True, image_ids=self.train_image_ids)
+                                                  filter_empty=True, image_ids=self.train_image_ids,
+                                                  augment=self.augment)
             self.train_sampler = None
         else:
             keep = sorted(positive + empty)  # drop the ignore-only frames
             self.train_set = FlirDetectionDataset(train_split, policy=self.policy, flip_p=self.flip_p,
                                                   filter_empty=False,
-                                                  image_ids=[records[i].image_id for i in keep])
+                                                  image_ids=[records[i].image_id for i in keep],
+                                                  augment=self.augment)
             pos = set(positive)
             self.train_sampler = EmptyMixSampler([k for k, i in enumerate(keep) if i in pos],
                                                  [k for k, i in enumerate(keep) if i not in pos],

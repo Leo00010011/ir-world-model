@@ -7,6 +7,13 @@ empty frames (``data.empty_ratio`` × positives, default 0.25). Splits (``irwm.d
 val = set02 (day) + set05 (night), ``train-all-04`` frames. Recipe: ``conf/train_kaist.yaml``
 (20 epochs, lr 1e-4, ×0.1 from epoch 15, validation every 2 epochs).
 
+Variants (2026-11-30): ``kaist_dinopca_aug_<rgb|ir>`` add training augmentation (``data.augment``:
+photometric + scale jitter / crop / pad, ``irwm.data.augment``) and stronger regularisation (wd 0.05,
+dropout 0.1, 3 encoder layers, 300 queries; ``conf/kaist_regime/augreg.yaml``);
+``kaist_dinopca_augpt_<rgb|ir>`` are the same, with the head initialised from the FLIR v2 head
+``pretrained.name`` (``det_rgb`` / ``det_ir``; ``irwm.detection.pretrained``). Smoke mode turns
+augmentation off (as it does the flip) but still loads the pretrained head.
+
 Each validation scores the val sets (``val/*``) and a fixed train subset (``train_eval/*``): AP, AP50,
 per-class AP/AP50 and AP/AP50 on occluded pedestrians (``*_occ_{partial,heavy,any}``), then splits each
 set by frame: ``*_nonempty/*`` (AP on frames with a box) and ``*_empty/*`` (FPPI and the fraction of
@@ -89,6 +96,21 @@ def check_config(cfg: DictConfig) -> None:
         raise ValueError(f"data.empty_ratio must be a number >= 0 or 'all', got {cfg.data.empty_ratio!r}")
     if int(cfg.kaist.val_stride) < 1:
         raise ValueError(f"kaist.val_stride must be >= 1, got {cfg.kaist.val_stride}")
+    pre = cfg.get("pretrained") or {}
+    if pre.get("name") is not None:
+        if pre["name"] not in FROZEN_DATASET or FROZEN_DATASET[pre["name"]] == "kaist":
+            raise ValueError(f"pretrained.name {pre['name']!r} must be a frozen head of another dataset "
+                             "(e.g. det_rgb / det_ir)")
+        if FROZEN_MODALITY[pre["name"]] != cfg.modality:
+            raise ValueError(f"pretrained.name {pre['name']!r} is a {FROZEN_MODALITY[pre['name']]} head, "
+                             f"this run is {cfg.modality}")
+        if len(pre.get("class_map") or []) != KAIST_NUM_CLASSES:
+            raise ValueError(f"pretrained.class_map needs {KAIST_NUM_CLASSES} entries, got {pre.get('class_map')}")
+    aug = cfg.data.get("augment") or {}
+    if aug.get("enabled"):
+        from irwm.data.augment import DetectionAugment
+
+        DetectionAugment.from_config(_container(aug), cfg.modality)  # validates the values
 
 
 def fit_complete(trainer: L.Trainer) -> bool:
@@ -109,6 +131,7 @@ def main(cfg: DictConfig) -> None:
     # Heavy imports after the checks, so a misconfigured machine fails in seconds.
     from irwm.data.detection import KaistDetectionDataModule, first_nonempty_ids
     from irwm.data.kaist import KAIST_CLASS_NAMES, KAIST_LABEL_TO_CATEGORY_ID, KaistSplit, kaist_paired_root, kaist_root
+    from irwm.data.augment import DetectionAugment
     from irwm.detection.detrex_adapter import select_msda
     from irwm.detection.frozen import export_frozen
     from irwm.detection.lightning import DetectorModule
@@ -125,10 +148,11 @@ def main(cfg: DictConfig) -> None:
                      num_workers=cfg.data.num_workers, flip_p=cfg.data.flip_p,
                      val_stride=cfg.kaist.val_stride,
                      train_eval_stride=None if te_stride is None else int(te_stride),
-                     empty_ratio=cfg.data.empty_ratio, seed=cfg.seed)
+                     empty_ratio=cfg.data.empty_ratio, seed=cfg.seed,
+                     augment=DetectionAugment.from_config(_container(cfg.data.augment), cfg.modality))
     if smoke:
         ids = first_nonempty_ids(KaistSplit.load(cfg.modality, "train"), cfg.smoke.n_frames, policy)
-        dm_kwargs.update(flip_p=0.0, train_image_ids=ids, val_split="train", val_image_ids=ids)
+        dm_kwargs.update(flip_p=0.0, augment=None, train_image_ids=ids, val_split="train", val_image_ids=ids)
     dm = KaistDetectionDataModule(**dm_kwargs)
     dm.setup("fit")
     optim = _container(cfg.optim)
@@ -141,6 +165,16 @@ def main(cfg: DictConfig) -> None:
                            val_subsets=dm.val_subsets, val_negatives=dm.val_negatives,
                            fp_thresholds=list(cfg.kaist.fp_thresholds))
     model.metrics_dir = run_dir / "val_metrics"
+    pretrained = None
+    if cfg.pretrained.name is not None:  # a SLURM requeue then restores its own checkpoint over it
+        from irwm.detection.pretrained import init_from_frozen
+        from irwm.features.encoder import encoder_tag
+
+        pretrained = init_from_frozen(model.detector, cfg.pretrained.name, list(cfg.pretrained.class_map),
+                                      encoder_tag=encoder_tag(policy, cfg.encoder.kind))
+        print(f"[train_kaist] head initialised from {cfg.pretrained.name}: {pretrained['copied']} copied, "
+              f"{pretrained['class_mapped']} class-mapped, {pretrained['query_sliced']} query-sliced, "
+              f"{pretrained['n_dropped']} dropped", flush=True)
 
     logger = make_wandb_logger(cfg, save_dir=run_dir)
     counts = {"n_train_frames": dm.train_epoch_size, "n_train_positive": dm.n_positive,
@@ -180,6 +214,10 @@ def main(cfg: DictConfig) -> None:
     common = {"name": cfg.name, "dataset": cfg.dataset, "modality": cfg.modality, "arch": model.arch,
               "encoder_kind": cfg.encoder.get("kind"), "policy": policy, "image_size": list(model.image_size),
               "msda": msda, **counts, "fit_wall_s": fit_s,
+              "augment": _container(cfg.data.augment) if dm.augment is not None else None,
+              "regularisation": {"weight_decay": float(cfg.optim.weight_decay),
+                                 "detector_overrides": _container(cfg.detector.overrides)},
+              "pretrained": pretrained,
               "gpu": gpu, "gpu_hours": fit_s / 3600 * max(1, int(gpu.get("world_size", 1))),
               "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30,
               "data_root": str(kaist_root()), "annotations_root": str(kaist_paired_root()), "git": git_info()}

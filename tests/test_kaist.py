@@ -478,3 +478,223 @@ class TestRealData:
             for occ in (None, *OCCLUSION_LEVELS.values()):
                 gt = va.to_coco_gt(occlusion=occ)
                 assert coco_map(gt, _perfect(va.to_coco_gt()), class_names=KAIST_CLASS_NAMES)["AP"] == pytest.approx(1.0)
+
+
+# --------------------------------------------------------------------------- 2026-11-30: augmentation,
+# stronger regularisation and pretrained initialisation
+from irwm.data.augment import DetectionAugment  # noqa: E402
+
+
+class TestAugment:
+    @staticmethod
+    def _img(h=448, w=560):
+        return torch.randn(3, h, w)
+
+    def test_identity_and_disabled(self):
+        aug = DetectionAugment(modality="rgb")
+        img, boxes, labels = self._img(), torch.tensor([[10.0, 20.0, 50.0, 120.0]]), torch.tensor([0])
+        out = aug(img, boxes, labels)
+        assert torch.equal(out[0], img) and torch.equal(out[1], boxes) and torch.equal(out[2], labels)
+        assert DetectionAugment.from_config({"enabled": False}, "rgb") is None
+
+    def test_zoom_in_boxes(self):
+        aug = DetectionAugment(modality="rgb", scale_range=(2.0, 2.0), min_visible=0.25)
+        h, w = 448, 560
+        boxes = torch.tensor([[100.0, 100.0, 140.0, 200.0],   # ends up somewhere inside or cut
+                              [0.0, 0.0, 4.0, 4.0]])           # corner box
+        img, b, lab = aug(self._img(), boxes, torch.tensor([0, 1]), generator=torch.Generator().manual_seed(0))
+        assert img.shape == (3, h, w)
+        assert (b[:, 0] >= 0).all() and (b[:, 2] <= w).all() and (b[:, 1] >= 0).all() and (b[:, 3] <= h).all()
+        # every kept box is a 2x-scaled, shifted (and clipped) source box
+        g = torch.Generator().manual_seed(0)
+        ox, oy = int(torch.randint(0, 2 * w - w + 1, (), generator=g)), int(torch.randint(0, 2 * h - h + 1, (), generator=g))
+        ref = (boxes * 2 - torch.tensor([ox, oy, ox, oy])).clamp(min=0)
+        ref[:, [0, 2]] = ref[:, [0, 2]].clamp(max=w)
+        ref[:, [1, 3]] = ref[:, [1, 3]].clamp(max=h)
+        for row, l in zip(b, lab):
+            assert torch.allclose(row, ref[int(l)])
+
+    def test_zoom_out_pads_with_mean(self):
+        from irwm.worldmodel.reference import IMAGENET_MEAN, IMAGENET_STD
+
+        boxes = torch.tensor([[0.0, 0.0, 560.0, 448.0]])
+        aug = DetectionAugment(modality="rgb", scale_range=(0.5, 0.5))
+        img, b, _ = aug(torch.ones(3, 448, 560), boxes, torch.tensor([0]), generator=torch.Generator().manual_seed(1))
+        x0, y0, x1, y1 = (int(v) for v in b[0].round())
+        assert (x1 - x0, y1 - y0) == (280, 224)
+        assert img[:, y0:y1, x0:x1].allclose(torch.ones(1)) and img.sum() == pytest.approx(280 * 224 * 3, rel=1e-3)
+        # thermal: grey padding, so the de-normalised channels stay identical
+        mean, std = torch.tensor(IMAGENET_MEAN).view(3, 1, 1), torch.tensor(IMAGENET_STD).view(3, 1, 1)
+        th = DetectionAugment(modality="thermal", scale_range=(0.5, 0.5))
+        img, _, _ = th((torch.full((1, 448, 560), 0.2).repeat(3, 1, 1) - mean) / std, boxes, torch.tensor([0]),
+                       generator=torch.Generator().manual_seed(1))
+        x01 = img * std + mean
+        assert torch.allclose(x01[0], x01[1], atol=1e-5) and torch.allclose(x01[0], x01[2], atol=1e-5)
+
+    def test_min_visible_drops(self):
+        aug = DetectionAugment(modality="rgb", scale_range=(1.5, 1.5), min_visible=1.0)
+        # a box on the far right edge cannot stay fully visible for every crop offset; with min_visible=1
+        # it survives only if entirely inside
+        boxes = torch.tensor([[540.0, 10.0, 560.0, 60.0]])
+        for seed in range(5):
+            _, b, _ = aug(self._img(), boxes, torch.tensor([0]), generator=torch.Generator().manual_seed(seed))
+            if len(b):
+                assert torch.allclose((b[0, 2] - b[0, 0]) * (b[0, 3] - b[0, 1]), torch.tensor(30.0 * 75.0))
+
+    def test_photometric(self):
+        from irwm.worldmodel.reference import IMAGENET_MEAN, IMAGENET_STD
+
+        mean, std = torch.tensor(IMAGENET_MEAN).view(3, 1, 1), torch.tensor(IMAGENET_STD).view(3, 1, 1)
+        gray = torch.rand(1, 64, 80).repeat(3, 1, 1)
+        x = (gray - mean) / std
+        th = DetectionAugment(modality="thermal", brightness=0.2, contrast=0.3, gamma=(0.7, 1.4))
+        y, _, _ = th(x, torch.zeros(0, 4), torch.zeros(0, dtype=torch.long), generator=torch.Generator().manual_seed(0))
+        y01 = y * std + mean
+        assert not torch.allclose(y, x) and torch.allclose(y01[0], y01[1], atol=1e-5) and torch.allclose(y01[0], y01[2], atol=1e-5)
+        rgb = DetectionAugment(modality="rgb", brightness=0.3, contrast=0.3, saturation=0.3, hue=0.02)
+        z, _, _ = rgb(torch.randn(3, 64, 80), torch.zeros(0, 4), torch.zeros(0, dtype=torch.long))
+        assert z.shape == (3, 64, 80) and torch.isfinite(z).all()
+        with pytest.raises(ValueError, match="thermal"):
+            DetectionAugment(modality="thermal", saturation=0.3)
+        with pytest.raises(ValueError, match="scale_range"):
+            DetectionAugment(modality="rgb", scale_range=(1.5, 1.0))
+
+    def test_from_config(self):
+        cfg = {"enabled": True, "scale_range": [0.8, 1.5], "min_visible": 0.25,
+               "rgb": {"brightness": 0.3, "contrast": 0.3, "saturation": 0.3, "hue": 0.02},
+               "thermal": {"brightness": 0.2, "contrast": 0.3, "gamma": [0.7, 1.4]}}
+        th = DetectionAugment.from_config(cfg, "thermal")
+        assert th.gamma == (0.7, 1.4) and th.saturation == 0 and th.scale_range == (0.8, 1.5)
+        assert DetectionAugment.from_config(cfg, "rgb").hue == 0.02
+
+    def test_data_module_train_only(self, tiny_kaist):
+        aug = DetectionAugment(modality="thermal", scale_range=(1.3, 1.3), brightness=0.2)
+        dm = _dm(tiny_kaist, augment=aug, train_eval_stride=1)
+        assert dm.train_set.augment is aug
+        assert dm.val_set.augment is None and dm.train_eval_set.augment is None
+        item = dm.train_set[0]
+        assert item["image"].shape == (3, 448, 560)
+        plain = _dm(tiny_kaist, empty_ratio=0)
+        assert plain.train_set.augment is None
+
+
+def _tiny_head(num_classes, **over):
+    from irwm.detection.detector import DINODetector
+
+    return DINODetector(num_classes=num_classes, overrides=over or None)
+
+
+def _write_frozen(name, det, encoder_tag="dinov2_vitb14reg_448x560_l3-6-9-12_pca1152", tamper=False):
+    import hashlib
+
+    from irwm.detection.frozen import frozen_dir
+
+    out = frozen_dir(name)
+    out.mkdir(parents=True)
+    torch.save(det.state_dict(), out / "head.pt")
+    sha = hashlib.sha256((out / "head.pt").read_bytes()).hexdigest()
+    meta = {"name": name, "modality": "thermal", "dataset": "flir_v2", "epoch": 34,
+            "detector": {"in_channels": 1152, "stem_dim": 768, "num_classes": 6, "overrides": {}},
+            "encoder": {"policy": "native", "encoder_tag": encoder_tag},
+            "head_sha256": "0" * 64 if tamper else sha}
+    (out / "meta.json").write_text(json.dumps(meta))
+
+
+class TestPretrained:
+    REG = {"num_queries": 300, "transformer.encoder.num_layers": 3, "transformer.encoder.attn_dropout": 0.1,
+           "transformer.encoder.ffn_dropout": 0.1, "transformer.decoder.attn_dropout": 0.1,
+           "transformer.decoder.ffn_dropout": 0.1}
+    TAG = "dinov2_vitb14reg_448x560_l3-6-9-12_pca1152"
+
+    def test_init_from_frozen(self, irwm_env):
+        from irwm.detection.pretrained import init_from_frozen
+
+        torch.manual_seed(0)
+        src = _tiny_head(6)
+        _write_frozen("det_ir", src)
+        dst = _tiny_head(2, **self.REG)
+        rep = init_from_frozen(dst, "det_ir", [0, 1], encoder_tag=self.TAG)
+        s, d = src.state_dict(), dst.state_dict()
+        assert rep["class_mapped"] > 0 and rep["query_sliced"] == 1 and rep["n_dropped"] > 0
+        assert all(".encoder.layers.3." in k or ".encoder.layers.4." in k or ".encoder.layers.5." in k
+                   for k in rep["dropped"])
+        assert torch.equal(d["detr.label_enc.weight"], s["detr.label_enc.weight"][[0, 1]])
+        assert torch.equal(d["detr.class_embed.6.bias"], s["detr.class_embed.6.bias"][[0, 1]])
+        assert torch.equal(d["detr.transformer.tgt_embed.weight"], s["detr.transformer.tgt_embed.weight"][:300])
+        k = "detr.transformer.encoder.layers.2.ffns.0.layers.0.0.weight"
+        k = k if k in d else next(x for x in d if ".encoder.layers.2." in x)
+        assert torch.equal(d[k], s[k])
+        assert torch.equal(d["detr.backbone.net.proj.weight"], s["detr.backbone.net.proj.weight"])
+        assert all(p.requires_grad for p in dst.parameters())
+
+    def test_class_map_order(self, irwm_env):
+        from irwm.detection.pretrained import map_head_state
+
+        src = _tiny_head(6).state_dict()
+        out, _ = map_head_state(src, _tiny_head(2).state_dict(), [1, 0])
+        assert torch.equal(out["detr.label_enc.weight"][0], src["detr.label_enc.weight"][1])
+        with pytest.raises(ValueError, match="class_map"):
+            map_head_state(src, _tiny_head(2).state_dict(), [0, 1, 2])
+        with pytest.raises(ValueError):
+            map_head_state(src, _tiny_head(2).state_dict(), [0, 9])
+
+    def test_checks(self, irwm_env):
+        from irwm.detection.pretrained import init_from_frozen
+
+        _write_frozen("det_ir", _tiny_head(6), tamper=True)
+        with pytest.raises(ValueError, match="SHA-256"):
+            init_from_frozen(_tiny_head(2), "det_ir", [0, 1], encoder_tag=self.TAG)
+        _write_frozen("det_rgb", _tiny_head(6), encoder_tag="other_tag")
+        with pytest.raises(ValueError, match="features"):
+            init_from_frozen(_tiny_head(2), "det_rgb", [0, 1], encoder_tag=self.TAG)
+
+
+class TestAugRegConfigs:
+    @pytest.mark.parametrize("head,modality,src", [
+        ("kaist_dinopca_aug_rgb", "rgb", None), ("kaist_dinopca_aug_ir", "thermal", None),
+        ("kaist_dinopca_augpt_rgb", "rgb", "det_rgb"), ("kaist_dinopca_augpt_ir", "thermal", "det_ir")])
+    def test_heads(self, irwm_env, head, modality, src):
+        cfg = _compose([f"kaist={head}"])
+        _entry().check_config(cfg)
+        assert cfg.name == head and cfg.modality == modality and cfg.pretrained.name == src
+        assert cfg.data.augment.enabled and cfg.optim.weight_decay == 0.05
+        assert dict(cfg.detector.overrides) == TestPretrained.REG
+        assert cfg.detector.stem_dim == 768 and list(cfg.pretrained.class_map) == [0, 1]
+        # everything else is the 2026-11-27 recipe
+        assert cfg.trainer.max_epochs == 20 and cfg.optim.lr == 1e-4 and cfg.data.empty_ratio == 0.25
+
+    @pytest.mark.parametrize("head", ["kaist_dinopca_rgb", "kaist_dinopca_ir"])
+    def test_baseline_unchanged(self, irwm_env, head):
+        cfg = _compose([f"kaist={head}"])
+        assert not cfg.data.augment.enabled and cfg.optim.weight_decay == 1e-4
+        assert dict(cfg.detector.overrides) == {} and cfg.pretrained.name is None
+
+    def test_bad_pretrained(self, irwm_env):
+        check = _entry().check_config
+        with pytest.raises(ValueError, match="thermal head"):
+            check(_compose(["kaist=kaist_dinopca_augpt_rgb", "pretrained.name=det_ir"]))
+        with pytest.raises(ValueError, match="another dataset"):
+            check(_compose(["kaist=kaist_dinopca_augpt_ir", "pretrained.name=kaist_dinopca_ir"]))
+        with pytest.raises(ValueError, match="class_map"):
+            check(_compose(["kaist=kaist_dinopca_augpt_ir", "pretrained.class_map=[0]"]))
+        with pytest.raises(ValueError, match="saturation"):
+            check(_compose(["kaist=kaist_dinopca_aug_ir", "+data.augment.thermal.saturation=0.3"]))
+
+    def test_frozen_names(self):
+        from irwm.detection.frozen import FROZEN_DATASET, FROZEN_MODALITY
+
+        for v in ("aug", "augpt"):
+            assert FROZEN_DATASET[f"kaist_dinopca_{v}_ir"] == "kaist" and FROZEN_MODALITY[f"kaist_dinopca_{v}_ir"] == "thermal"
+            assert FROZEN_MODALITY[f"kaist_dinopca_{v}_rgb"] == "rgb"
+
+    def test_launcher_dry_run(self):
+        env = {k: v for k, v in os.environ.items() if k != "IRWM_CKPT_ROOT"}
+        out = subprocess.run(["bash", "slurm/train_kaist_augreg.sh", "ctcomp3", "--dry-run"], cwd=REPO,
+                             capture_output=True, text=True, env={**env, "IRWM_CKPT_ROOT": "/nonexistent"},
+                             check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert len(lines) == 4
+        for head, cam in [("kaist_dinopca_aug_rgb", "visible"), ("kaist_dinopca_aug_ir", "lwir"),
+                          ("kaist_dinopca_augpt_rgb", "visible"), ("kaist_dinopca_augpt_ir", "lwir")]:
+            (ln,) = [x for x in lines if f"kaist={head} " in x]
+            assert f"IRWM_STAGE_KAIST_CAMERAS={cam}" in ln and "--time=270" in ln

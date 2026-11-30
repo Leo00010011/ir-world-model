@@ -4,7 +4,8 @@
 #
 #   slurm/train_kaist.sh <site> [--smoke] [--heads h1,h2] [--dry-run] [-- hydra overrides...]
 #
-#   --heads    comma list: kaist_dinopca_rgb, kaist_dinopca_ir (or rgb, ir). Default: both.
+#   --heads    comma list of kaist_dinopca[_aug|_augpt]_<rgb|ir> (or rgb, ir). Default: the two
+#              2026-11-27 heads. The 2026-11-30 variants: slurm/train_kaist_augreg.sh.
 #   --smoke    pipeline check: 32 frames, 60 steps, val on the same frames (smoke.enabled=true), 45 min.
 #   --dry-run  print the exact sbatch command of every head and submit nothing.
 #   after --   extra Hydra overrides passed to every job (e.g. -- seed=1 data.batch_size=8).
@@ -41,12 +42,14 @@ done
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-ALL_HEADS=(kaist_dinopca_rgb kaist_dinopca_ir)
+DEFAULT_HEADS=(kaist_dinopca_rgb kaist_dinopca_ir)
+ALL_HEADS=(kaist_dinopca_rgb kaist_dinopca_ir kaist_dinopca_aug_rgb kaist_dinopca_aug_ir
+           kaist_dinopca_augpt_rgb kaist_dinopca_augpt_ir)
 heads=()
 IFS=',' read -ra req <<< "${heads_arg}"
 for h in "${req[@]}"; do
     case "${h}" in
-        all) heads+=("${ALL_HEADS[@]}") ;;
+        all) heads+=("${DEFAULT_HEADS[@]}") ;;
         rgb|ir) heads+=("kaist_dinopca_${h}") ;;
         *) heads+=("${h}") ;;
     esac
