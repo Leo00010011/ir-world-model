@@ -1,0 +1,26 @@
+# KAIST-Paired test inference (user, 2026-12-01): frozen KAIST heads on the test split (set06-set11,
+# test-all-20), raw detections saved for local scoring. No metrics are computed here.
+# Launcher: slurm/infer_kaist.sh (stages the test frames + KAIST-Paired annotations of both cameras):
+#   bash slurm/infer_kaist.sh ctcomp3
+#   bash slurm/infer_kaist.sh ctcomp3 'heads=[kaist_dinopca_aug100_rgb,kaist_dinopca_aug100_ir]'
+# Detection files are write-once: a rerun stops before loading anything unless overwrite=true.
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: detection
+
+heads: [kaist_dinopca_aug_rgb, kaist_dinopca_aug_ir]  # augreg heads from scratch (2026-11-30); all 2-class or all 1-class
+test_modalities: [rgb, thermal]  # cameras to run every head on (both: in-domain + cross-modal cells)
+split: test
+batch_size: 16             # no prediction depends on it
+num_workers: ${cluster.num_workers}
+device: cuda
+msda: cuda                 # detrex deformable attention: cuda (compiled op, cluster) | auto | pytorch
+overwrite: false
+log_every: 20              # progress line every N batches (0: off)
+max_images: null           # smoke runs only: first N frames, written as <camera>_test-first<N>.json.gz

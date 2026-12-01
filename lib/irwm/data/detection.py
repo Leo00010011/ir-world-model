@@ -272,14 +272,19 @@ class KaistDetectionDataModule(FlirDetectionDataModule):
       negatives: they are dropped, since training on them as background would teach the head to suppress
       the people / person? groups that scoring ignores.
 
-    GT categories are ``{1: person, 2: cyclist}``; ``people``, ``person?`` and ``unpaired`` are crowd.
+    - ``merge_cyclist`` (user, 2026-12-01; default ``False``): cyclists are trained and scored as person
+      (``KaistSplit.load(merge_cyclist=True)``), a one-class head.
+
+    GT categories are ``{1: person, 2: cyclist}`` (``{1: person}`` when merged); ``people``, ``person?``
+    and ``unpaired`` are crowd.
     """
 
     def __init__(self, *, root=None, paired_root=None, val_stride: int = 1, train_eval_stride: int | None = None,
                  occlusion_variants: dict[str, Sequence[int]] | None = None, empty_ratio: EmptyRatio = 0.25,
-                 seed: int = 0, augment: Callable | None = None, **kwargs) -> None:
+                 seed: int = 0, augment: Callable | None = None, merge_cyclist: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.augment = augment
+        self.merge_cyclist = bool(merge_cyclist)
         from irwm.data.kaist import OCCLUSION_LEVELS
 
         n_empty_per_epoch(empty_ratio, 0, 0)  # validates the value
@@ -324,7 +329,7 @@ class KaistDetectionDataModule(FlirDetectionDataModule):
             return
         from irwm.data.kaist import KaistSplit, train_eval_ids
 
-        load = dict(root=self.root, paired_root=self.paired_root)
+        load = dict(root=self.root, paired_root=self.paired_root, merge_cyclist=self.merge_cyclist)
         train_split = KaistSplit.load(self.modality, "train", **load)
         if self.val_split == "train":
             val_split, val_ids = train_split, self.val_image_ids

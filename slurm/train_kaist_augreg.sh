@@ -6,9 +6,14 @@
 #   kaist_dinopca_augpt_rgb  visible, the same, head initialised from a FLIR head (default det_rgb)
 #   kaist_dinopca_augpt_ir   lwir,    the same, head initialised from a FLIR head (default det_ir)
 #
+# With --long (user, 2026-12-01) the same four on a 100-epoch schedule (lr x0.1 from epoch 75, validation
+# every 10 epochs) with cyclists merged into person (1 class), as kaist_dinopca_aug100_<rgb|ir> /
+# kaist_dinopca_augpt100_<rgb|ir> (own names: frozen exports are write-once).
+#
 #   slurm/train_kaist_augreg.sh <site> [options] [-- hydra overrides for every job...]
 #
 #   --only all|scratch|pretrained   which jobs to submit (default: all four)
+#   --long                          100 epochs, lr drop at 75, person only (the *100 heads; 900 min)
 #   --rgb-pretrained NAME           FLIR head for kaist_dinopca_augpt_rgb (default det_rgb)
 #   --ir-pretrained NAME            FLIR head for kaist_dinopca_augpt_ir  (default det_ir)
 #   --rgb-class-map MAP             class_map for the rgb head, e.g. "[0,1]" (default: from NAME)
@@ -19,26 +24,29 @@
 #   det_rgb / det_ir                     FLIR v2      class_map [0,1]  (person->person, bike->cyclist)
 #   aligned_dinopca_rgb / _ir            aligned v1   class_map [0,0]  (person->person, person->cyclist)
 # Other heads need an explicit --*-class-map; train_kaist.py rejects heads that do not fit.
+# With --long the head has 1 class and the default map is [0] (source person) for all four sources.
 #
 # Examples:
 #   bash slurm/train_kaist_augreg.sh ctcomp3
+#   bash slurm/train_kaist_augreg.sh ctcomp3 --long --only scratch
 #   bash slurm/train_kaist_augreg.sh ctcomp3 --only pretrained \
 #       --rgb-pretrained aligned_dinopca_rgb --ir-pretrained aligned_dinopca_ir
 #
 # A thin wrapper over slurm/train_kaist.sh (same staging and resources). The pretrained heads are
 # submitted one call each, so each gets its own pretrained.* override. Time: 270 min as the 2026-11-27
-# runs (2.8 h on an L4); pass TIME=360 if augmentation slows epochs. Any GPU at least as fast as an L4
+# runs (2.8 h on an L4); pass TIME=360 if augmentation slows epochs. --long: 900 min (slurm/train_kaist.sh). Any GPU at least as fast as an L4
 # is fine: never pin a type.
 set -euo pipefail
 
-usage() { sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [[ $# -ge 1 && "$1" != -* ]] || usage
 site="$1"; shift
-only="all"; rgb_src="det_rgb"; ir_src="det_ir"; rgb_map=""; ir_map=""; pass=(); extra=()
+only="all"; long=""; rgb_src="det_rgb"; ir_src="det_ir"; rgb_map=""; ir_map=""; pass=(); extra=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --only) [[ $# -ge 2 ]] || usage; only="$2"; shift ;;
+        --long) long="100" ;;
         --rgb-pretrained) [[ $# -ge 2 ]] || usage; rgb_src="$2"; shift ;;
         --ir-pretrained) [[ $# -ge 2 ]] || usage; ir_src="$2"; shift ;;
         --rgb-class-map) [[ $# -ge 2 ]] || usage; rgb_map="$2"; shift ;;
@@ -56,6 +64,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Default class_map of a source head (KAIST person = 0, cyclist = 1 <- source class indices).
 default_map() {
+    if [[ -n "${long}" ]]; then  # person-only head: source person is index 0 in FLIR v2 and aligned v1
+        case "$1" in det_rgb|det_ir|aligned_dinopca_rgb|aligned_dinopca_ir) echo "[0]" ;; *) echo "" ;; esac
+        return
+    fi
     case "$1" in
         det_rgb|det_ir) echo "[0,1]" ;;
         aligned_dinopca_rgb|aligned_dinopca_ir) echo "[0,0]" ;;
@@ -93,10 +105,10 @@ submit() {  # heads, then extra hydra overrides
 }
 
 if [[ "${only}" != "pretrained" ]]; then
-    submit "kaist_dinopca_aug_rgb,kaist_dinopca_aug_ir"
+    submit "kaist_dinopca_aug${long}_rgb,kaist_dinopca_aug${long}_ir"
 fi
 if [[ "${only}" != "scratch" ]]; then
-    echo "[train_kaist_augreg] augpt_rgb <- ${rgb_src} class_map ${rgb_map}; augpt_ir <- ${ir_src} class_map ${ir_map}"
-    submit "kaist_dinopca_augpt_rgb" "pretrained.name=${rgb_src}" "pretrained.class_map=${rgb_map}"
-    submit "kaist_dinopca_augpt_ir" "pretrained.name=${ir_src}" "pretrained.class_map=${ir_map}"
+    echo "[train_kaist_augreg] augpt${long}_rgb <- ${rgb_src} class_map ${rgb_map}; augpt${long}_ir <- ${ir_src} class_map ${ir_map}"
+    submit "kaist_dinopca_augpt${long}_rgb" "pretrained.name=${rgb_src}" "pretrained.class_map=${rgb_map}"
+    submit "kaist_dinopca_augpt${long}_ir" "pretrained.name=${ir_src}" "pretrained.class_map=${ir_map}"
 fi

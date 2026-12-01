@@ -5,7 +5,8 @@ and, for the aligned FLIR v1 backbone ablation (F18, Roadmap Phase 2b),
 ``aligned_{dinopca,dino3072,mae}_{rgb,ir}`` (``ir`` → modality ``thermal``), and for KAIST-Paired
 (2026-11-27) ``kaist_dinopca_{rgb,ir}``, plus the 2026-11-30 KAIST variants ``kaist_dinopca_aug_{rgb,ir}``
 (augmentation + stronger regularisation, from scratch) and ``kaist_dinopca_augpt_{rgb,ir}`` (the same,
-initialised from the FLIR v2 heads ``det_rgb`` / ``det_ir``). Layout::
+initialised from the FLIR v2 heads ``det_rgb`` / ``det_ir``), and their 100-epoch versions (2026-12-01)
+``kaist_dinopca_aug100_{rgb,ir}`` / ``kaist_dinopca_augpt100_{rgb,ir}`` (lr ×0.1 from epoch 75). Layout::
 
     $IRWM_CKPT_ROOT/detection/frozen/<name>/
     ├── head.pt     # DINODetector state_dict (keys "detr.*"), fp32 master weights of 16-mixed training
@@ -37,7 +38,8 @@ from irwm.utils.tracking import git_info
 
 ALIGNED_BACKBONES: tuple[str, ...] = ("dinopca", "dino3072", "mae")
 KAIST_BACKBONES: tuple[str, ...] = ("dinopca",)
-KAIST_VARIANTS: tuple[str, ...] = ("", "_aug", "_augpt")  # 2026-11-27 recipe, +aug/reg, +aug/reg from FLIR v2
+# 2026-11-27 recipe, +aug/reg, +aug/reg from FLIR v2, and both on the 100-epoch schedule (2026-12-01)
+KAIST_VARIANTS: tuple[str, ...] = ("", "_aug", "_augpt", "_aug100", "_augpt100")
 _SUFFIX_MODALITY: dict[str, str] = {"rgb": "rgb", "ir": "thermal"}
 FROZEN_NAMES: tuple[str, ...] = ("det_rgb", "det_ir") + tuple(
     f"aligned_{b}_{m}" for b in ALIGNED_BACKBONES for m in _SUFFIX_MODALITY) + tuple(

@@ -29,6 +29,10 @@
 #   kaist_dinopca_augpt_<rgb|ir>  the same, head initialised from the FLIR v2 head det_rgb / det_ir
 #                                 (pretrained.name; FLIR person -> person, bike -> cyclist)
 #   Launch all four: bash slurm/train_kaist_augreg.sh ctcomp3
+# Long, person-only variants (user, 2026-12-01): kaist_dinopca_aug100_<rgb|ir> / kaist_dinopca_augpt100_<rgb|ir>
+#   = the two above with 100 epochs (lr x0.1 from epoch 75), validation + train_eval every 10 epochs and
+#   cyclists merged into person (kaist.merge_cyclist, 1-class head; augpt100 maps FLIR person -> person).
+#   Launch: bash slurm/train_kaist_augreg.sh ctcomp3 --long [--only scratch]
 defaults:
   - irwm_base
   - _self_
@@ -49,6 +53,7 @@ kaist:
   val_stride: 1            # val: every train-all-04 frame (1 in 4 at 20 Hz) of set02 + set05 = 2,695 frames
   fp_thresholds: [0.3, 0.5]  # score thresholds of the empty-frame metrics (FPPI@t, frac_fp@t)
   train_eval_stride: 5     # train-set metrics: 1 in 5 train-all-04 frames per video (1 in 20 at 20 Hz) = 1,975 frames; null = off
+  merge_cyclist: false     # true (user, 2026-12-01): cyclist boxes are person boxes -> 1 class; needs detector.num_classes 1
 
 data:
   batch_size: 16
@@ -86,7 +91,7 @@ encoder:
   attention: sdpa          # the encoder of det_rgb / det_ir (TechStack §3.2)
 
 detector:
-  num_classes: 2           # irwm.data.kaist.KAIST_NUM_CLASSES
+  num_classes: 2           # irwm.data.kaist.KAIST_NUM_CLASSES (1 with kaist.merge_cyclist)
 
 export:                    # after a COMPLETE (non-smoke) fit, rank 0 exports best-eNNN.ckpt as the frozen head
   enabled: true            # $IRWM_CKPT_ROOT/detection/frozen/<name>/

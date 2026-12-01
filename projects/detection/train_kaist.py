@@ -75,9 +75,15 @@ def _container(node: DictConfig) -> dict:
     return OmegaConf.to_container(node, resolve=True)  # type: ignore[return-value]
 
 
+def kaist_class_names(cfg: DictConfig) -> tuple[str, ...]:
+    """The head's classes: ``("person", "cyclist")``, or ``("person",)`` with ``kaist.merge_cyclist``."""
+    from irwm.data.kaist import KAIST_CLASS_NAMES, KAIST_PERSON_ONLY_NAMES
+
+    return KAIST_PERSON_ONLY_NAMES if cfg.kaist.get("merge_cyclist", False) else KAIST_CLASS_NAMES
+
+
 def check_config(cfg: DictConfig) -> None:
     """Fail fast on an inconsistent KAIST config (before any data or weights are loaded)."""
-    from irwm.data.kaist import KAIST_NUM_CLASSES
     from irwm.detection.frozen import FROZEN_DATASET, FROZEN_MODALITY
     from irwm.detection.lightning import detector_arch
 
@@ -87,8 +93,10 @@ def check_config(cfg: DictConfig) -> None:
         raise ValueError(f"{cfg.name!r} is not a KAIST head name (kaist_<backbone>_<rgb|ir>)")
     if FROZEN_MODALITY[cfg.name] != cfg.modality:
         raise ValueError(f"{cfg.name}: modality {cfg.modality!r}, expected {FROZEN_MODALITY[cfg.name]!r}")
-    if cfg.detector.num_classes != KAIST_NUM_CLASSES:
-        raise ValueError(f"detector.num_classes {cfg.detector.num_classes} != {KAIST_NUM_CLASSES} (person, cyclist)")
+    names = kaist_class_names(cfg)
+    if cfg.detector.num_classes != len(names):
+        raise ValueError(f"detector.num_classes {cfg.detector.num_classes} != {len(names)} {names} "
+                         f"(kaist.merge_cyclist={cfg.kaist.get('merge_cyclist', False)})")
     if detector_arch(cfg.detector) != "dino" or cfg.encoder.policy != "native":
         raise ValueError(f"{cfg.name}: KAIST heads use the frozen-encoder DINO head at policy 'native'")
     if not (cfg.data.empty_ratio == "all" or (isinstance(cfg.data.empty_ratio, (int, float))
@@ -104,8 +112,8 @@ def check_config(cfg: DictConfig) -> None:
         if FROZEN_MODALITY[pre["name"]] != cfg.modality:
             raise ValueError(f"pretrained.name {pre['name']!r} is a {FROZEN_MODALITY[pre['name']]} head, "
                              f"this run is {cfg.modality}")
-        if len(pre.get("class_map") or []) != KAIST_NUM_CLASSES:
-            raise ValueError(f"pretrained.class_map needs {KAIST_NUM_CLASSES} entries, got {pre.get('class_map')}")
+        if len(pre.get("class_map") or []) != len(names):
+            raise ValueError(f"pretrained.class_map needs {len(names)} entries {names}, got {pre.get('class_map')}")
     aug = cfg.data.get("augment") or {}
     if aug.get("enabled"):
         from irwm.data.augment import DetectionAugment
@@ -130,7 +138,7 @@ def main(cfg: DictConfig) -> None:
                  "(detrex hard-codes .cuda() in denoising).")
     # Heavy imports after the checks, so a misconfigured machine fails in seconds.
     from irwm.data.detection import KaistDetectionDataModule, first_nonempty_ids
-    from irwm.data.kaist import KAIST_CLASS_NAMES, KAIST_LABEL_TO_CATEGORY_ID, KaistSplit, kaist_paired_root, kaist_root
+    from irwm.data.kaist import KaistSplit, kaist_paired_root, kaist_root
     from irwm.data.augment import DetectionAugment
     from irwm.detection.detrex_adapter import select_msda
     from irwm.detection.frozen import export_frozen
@@ -148,19 +156,21 @@ def main(cfg: DictConfig) -> None:
                      num_workers=cfg.data.num_workers, flip_p=cfg.data.flip_p,
                      val_stride=cfg.kaist.val_stride,
                      train_eval_stride=None if te_stride is None else int(te_stride),
-                     empty_ratio=cfg.data.empty_ratio, seed=cfg.seed,
+                     empty_ratio=cfg.data.empty_ratio, seed=cfg.seed, merge_cyclist=bool(cfg.kaist.merge_cyclist),
                      augment=DetectionAugment.from_config(_container(cfg.data.augment), cfg.modality))
     if smoke:
         ids = first_nonempty_ids(KaistSplit.load(cfg.modality, "train"), cfg.smoke.n_frames, policy)
         dm_kwargs.update(flip_p=0.0, augment=None, train_image_ids=ids, val_split="train", val_image_ids=ids)
     dm = KaistDetectionDataModule(**dm_kwargs)
     dm.setup("fit")
+    class_names = kaist_class_names(cfg)
+    assert dm.train_set.split.class_names == class_names, (dm.train_set.split.class_names, class_names)
     optim = _container(cfg.optim)
     if smoke:
         optim["lr_drop_epoch"] = None
     model = DetectorModule(detector=_container(cfg.detector), encoder=_container(cfg.encoder), optim=optim,
-                           val_gt=dm.val_gt, class_names=list(KAIST_CLASS_NAMES),
-                           label_to_category_id=dict(KAIST_LABEL_TO_CATEGORY_ID),
+                           val_gt=dm.val_gt, class_names=list(class_names),
+                           label_to_category_id={k: k + 1 for k in range(len(class_names))},
                            val_variants=dm.val_variants, extra_eval=dm.extra_eval(),
                            val_subsets=dm.val_subsets, val_negatives=dm.val_negatives,
                            fp_thresholds=list(cfg.kaist.fp_thresholds))
@@ -213,7 +223,7 @@ def main(cfg: DictConfig) -> None:
     gpu = model.gpu_info or {}
     common = {"name": cfg.name, "dataset": cfg.dataset, "modality": cfg.modality, "arch": model.arch,
               "encoder_kind": cfg.encoder.get("kind"), "policy": policy, "image_size": list(model.image_size),
-              "msda": msda, **counts, "fit_wall_s": fit_s,
+              "msda": msda, "class_names": list(class_names), **counts, "fit_wall_s": fit_s,
               "augment": _container(cfg.data.augment) if dm.augment is not None else None,
               "regularisation": {"weight_decay": float(cfg.optim.weight_decay),
                                  "detector_overrides": _container(cfg.detector.overrides)},

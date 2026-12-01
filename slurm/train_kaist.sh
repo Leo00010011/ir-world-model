@@ -4,8 +4,8 @@
 #
 #   slurm/train_kaist.sh <site> [--smoke] [--heads h1,h2] [--dry-run] [-- hydra overrides...]
 #
-#   --heads    comma list of kaist_dinopca[_aug|_augpt]_<rgb|ir> (or rgb, ir). Default: the two
-#              2026-11-27 heads. The 2026-11-30 variants: slurm/train_kaist_augreg.sh.
+#   --heads    comma list of kaist_dinopca[_aug|_augpt|_aug100|_augpt100]_<rgb|ir> (or rgb, ir). Default:
+#              the two 2026-11-27 heads. The 2026-11-30 / 2026-12-01 variants: slurm/train_kaist_augreg.sh.
 #   --smoke    pipeline check: 32 frames, 60 steps, val on the same frames (smoke.enabled=true), 45 min.
 #   --dry-run  print the exact sbatch command of every head and submit nothing.
 #   after --   extra Hydra overrides passed to every job (e.g. -- seed=1 data.batch_size=8).
@@ -18,6 +18,9 @@
 #   = ~6.7 min per epoch, 20 epochs = 2.2 h; 10 validations x ~4.7k frames (2.7k val + 2.0k train subset)
 #   at ~30 ms/frame = ~25 min; total ~2.7 h, x1.5 margin + staging/startup -> 270 min.
 #   (data.empty_ratio=all: ~9.4k frames per epoch, ~5.5 h total: pass TIME=540.) Any GPU at least as fast as an L4 is fine: never pin a type.
+# The 100-epoch heads (*_aug100_*, *_augpt100_*; 2026-12-01) default to 900 min (15 h): 100 x ~6.7 min
+#   = ~11.2 h of training + 10 validations x ~2.5 min = ~0.4 h, ~11.6 h, x1.3 margin (estimate, not
+#   measured). TIME=... overrides it for every head; a SLURM timeout requeues and resumes (max 3 times).
 #
 # Prints one "<head> <job id>" line per job at the end.
 set -euo pipefail
@@ -44,7 +47,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 DEFAULT_HEADS=(kaist_dinopca_rgb kaist_dinopca_ir)
 ALL_HEADS=(kaist_dinopca_rgb kaist_dinopca_ir kaist_dinopca_aug_rgb kaist_dinopca_aug_ir
-           kaist_dinopca_augpt_rgb kaist_dinopca_augpt_ir)
+           kaist_dinopca_augpt_rgb kaist_dinopca_augpt_ir kaist_dinopca_aug100_rgb kaist_dinopca_aug100_ir
+           kaist_dinopca_augpt100_rgb kaist_dinopca_augpt100_ir)
 heads=()
 IFS=',' read -ra req <<< "${heads_arg}"
 for h in "${req[@]}"; do
@@ -65,11 +69,16 @@ export IRWM_STAGE_KAIST_LIST="train-all-04.txt"
 [[ "${dry}" == "1" ]] && export IRWM_SUBMIT_DRY_RUN=1
 
 gres="${GRES:-gpu:1}"; mem="${MEM:-32}"
-time_min="${TIME:-270}"; [[ "${smoke}" == "1" ]] && time_min="${SMOKE_TIME:-45}"
+head_time() {  # default time limit (min) of one head: TIME / SMOKE_TIME win when set
+    if [[ "${smoke}" == "1" ]]; then echo "${SMOKE_TIME:-45}"
+    elif [[ "$1" == *100_* ]]; then echo "${TIME:-900}"
+    else echo "${TIME:-270}"; fi
+}
 
 declare -a summary=()
 for h in "${heads[@]}"; do
     if [[ "${h}" == *_rgb ]]; then export IRWM_STAGE_KAIST_CAMERAS=visible; else export IRWM_STAGE_KAIST_CAMERAS=lwir; fi
+    time_min="$(head_time "${h}")"
     overrides=("kaist=${h}" "cluster.gres='${gres}'" "cluster.timeout_min=${time_min}"
                "cluster.cpus_per_task=8" "cluster.num_workers=8" "cluster.mem_gb=${mem}")
     [[ "${smoke}" == "1" ]] && overrides+=("smoke.enabled=true")

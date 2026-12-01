@@ -15,6 +15,9 @@ cameras, every frame 640×512. Two sources are read from ``$IRWM_DATA_ROOT``::
   ``people``, ``person?`` and ``unpaired`` are **ignore regions**, following COCO: they are not
   loss targets, and in COCO GT each one is emitted once per kept category with ``iscrowd: 1``, so a
   detection on them is neither a TP nor an FP (the F2 rule, TechStack §3.4).
+- **Person-only label space (user, 2026-12-01):** ``KaistSplit.load(merge_cyclist=True)`` relabels
+  every cyclist box as person, so the split has one class (``class_names == ("person",)``, COCO id 1)
+  for targets, GT and metrics. Ignore regions are unchanged.
 - **Occlusion:** column 5 (0 none, 1 partial, 2 heavy). In paired data only ``person`` boxes are
   ever occluded. ``to_coco_gt(occlusion=...)`` keeps only the person boxes at those levels as GT
   and turns every other box into an ignore region, giving AP on occluded pedestrians.
@@ -61,6 +64,7 @@ KAIST_PAIRED_DIRNAME = "kaist-paired/annotations"
 KAIST_CLASS_NAMES: tuple[str, ...] = ("person", "cyclist")
 KAIST_NUM_CLASSES: int = len(KAIST_CLASS_NAMES)
 KAIST_LABEL_TO_CATEGORY_ID: dict[int, int] = {0: 1, 1: 2}
+KAIST_PERSON_ONLY_NAMES: tuple[str, ...] = ("person",)  # merge_cyclist=True (user, 2026-12-01)
 KAIST_IGNORED: frozenset[str] = frozenset({"people", "person?", "unpaired"})
 FRAME_WIDTH, FRAME_HEIGHT = 640, 512
 CAMERA: dict[str, str] = {"rgb": "visible", "thermal": "lwir"}
@@ -135,7 +139,7 @@ class KaistRecord:
     width: int
     height: int
     boxes: np.ndarray  # float32 [N, 4]
-    labels: np.ndarray  # int64 [N], 0..1
+    labels: np.ndarray  # int64 [N], 0..1 (all 0 when cyclists are merged into person)
     occlusion: np.ndarray  # int64 [N], 0 none / 1 partial / 2 heavy
     ann_ids: np.ndarray  # int64 [N]
     ignore_boxes: np.ndarray  # float32 [M, 4]: people / person? / unpaired
@@ -194,10 +198,14 @@ class KaistSplit:
 
     Duck-type compatible with ``FlirSplit`` / ``AlignedSplit`` for ``FlirDetectionDataset``:
     ``modality``, ``split``, ``root``, ``records``, ``by_image_id``, ``image_dataset`` and ``to_coco_gt``.
+    ``dataset`` matches the frozen KAIST heads' ``meta["dataset"]`` (``irwm.detection.inference.split_dataset``).
     """
 
+    dataset = "kaist"
+
     def __init__(self, modality: Modality, split: KaistSplitName, root: Path,
-                 records: list[KaistRecord], n_degenerate: int = 0) -> None:
+                 records: list[KaistRecord], n_degenerate: int = 0,
+                 class_names: tuple[str, ...] = KAIST_CLASS_NAMES) -> None:
         if modality not in get_args(Modality):
             raise ValueError(f"Unknown modality {modality!r}; expected one of {list(get_args(Modality))}")
         self.modality = modality
@@ -205,14 +213,20 @@ class KaistSplit:
         self.root = root
         self.records = records
         self.n_degenerate = n_degenerate
+        if tuple(class_names) not in (KAIST_CLASS_NAMES, KAIST_PERSON_ONLY_NAMES):
+            raise ValueError(f"class_names must be {KAIST_CLASS_NAMES} or {KAIST_PERSON_ONLY_NAMES}, got {class_names}")
+        self.class_names = tuple(class_names)
         self._by_id = {r.image_id: r for r in records}
         if len(self._by_id) != len(records):
             raise ValueError("duplicate image_id in records")
 
     @classmethod
     def load(cls, modality: Modality, split: KaistSplitName, root: Path | None = None,
-             paired_root: Path | None = None) -> KaistSplit:
-        """Parse the split's paired annotations for ``modality``'s camera. No image I/O."""
+             paired_root: Path | None = None, merge_cyclist: bool = False) -> KaistSplit:
+        """Parse the split's paired annotations for ``modality``'s camera. No image I/O.
+
+        ``merge_cyclist=True``: cyclist boxes become person boxes (label 0); one class.
+        """
         if modality not in get_args(Modality):
             raise ValueError(f"Unknown modality {modality!r}; expected one of {list(get_args(Modality))}")
         root = kaist_root() if root is None else Path(root)
@@ -222,6 +236,8 @@ class KaistSplit:
         for s, v, f in split_frames(split, root):
             boxes, labels, occ, ignore, bad = parse_bbgt(paired_root / s / v / cam / f"{f}.txt")
             n_degenerate += bad
+            if merge_cyclist:
+                labels = np.zeros_like(labels)
             image_id = image_id_of(s, v, f)
             file_name = f"images/{s}/{v}/{cam}/{f}.jpg"
             records.append(KaistRecord(
@@ -230,7 +246,13 @@ class KaistSplit:
                 ann_ids=image_id * 1000 + np.arange(len(labels), dtype=np.int64), ignore_boxes=ignore,
                 set_name=s, video=v, frame=int(f[1:]), time_of_day=TIME_OF_DAY[s],
             ))
-        return cls(modality, split, root, records, n_degenerate)
+        return cls(modality, split, root, records, n_degenerate,
+                   KAIST_PERSON_ONLY_NAMES if merge_cyclist else KAIST_CLASS_NAMES)
+
+    @property
+    def label_to_category_id(self) -> dict[int, int]:
+        """Label → COCO category id: ``{0: 1, 1: 2}``, or ``{0: 1}`` with cyclists merged."""
+        return {k: k + 1 for k in range(len(self.class_names))}
 
     def __len__(self) -> int:
         return len(self.records)
@@ -257,7 +279,7 @@ class KaistSplit:
         """A copy restricted to ``image_ids`` (order kept ascending). ``KeyError`` on unknown ids."""
         wanted = {self.by_image_id(int(i)).image_id for i in image_ids}
         return KaistSplit(self.modality, self.split, self.root,
-                          [r for r in self.records if r.image_id in wanted], self.n_degenerate)
+                          [r for r in self.records if r.image_id in wanted], self.n_degenerate, self.class_names)
 
     def image_dataset(self, transform: Callable[[np.ndarray], Any] | None = None) -> KaistImageDataset:
         """``KaistImageDataset(self, transform)``: the pixel reader for this split."""
@@ -265,7 +287,7 @@ class KaistSplit:
 
     def to_coco_gt(self, area: Literal["normalised", "native"] = "normalised",
                    occlusion: Sequence[int] | None = None) -> dict:
-        """COCO ground truth over person (id 1) and cyclist (id 2), ignore regions as crowd.
+        """COCO ground truth over person (id 1) and cyclist (id 2; absent when merged), ignore regions as crowd.
 
         ``occlusion=None``: every kept box is GT. ``occlusion=(1,)`` etc.: only person boxes at those
         levels are GT; every other kept box becomes a crowd region of its own category, so a
@@ -276,8 +298,9 @@ class KaistSplit:
         if area not in ("normalised", "native"):
             raise ValueError(f"Unknown area {area!r}; expected 'normalised' or 'native'")
         levels = None if occlusion is None else {int(o) for o in occlusion}
-        person = KAIST_CLASS_NAMES.index("person")
-        cat_ids = list(KAIST_LABEL_TO_CATEGORY_ID.values())
+        person = self.class_names.index("person")
+        label_to_cat = self.label_to_category_id
+        cat_ids = list(label_to_cat.values())
 
         def _area(b: np.ndarray, r: KaistRecord) -> float:
             bw, bh = float(b[2]), float(b[3])
@@ -290,7 +313,7 @@ class KaistSplit:
             for b, lab, occ, aid in zip(r.boxes, r.labels, r.occlusion, r.ann_ids):
                 crowd = levels is not None and not (int(lab) == person and int(occ) in levels)
                 annotations.append({"id": int(aid), "image_id": int(r.image_id),
-                                    "category_id": KAIST_LABEL_TO_CATEGORY_ID[int(lab)],
+                                    "category_id": label_to_cat[int(lab)],
                                     "bbox": [float(v) for v in b], "area": _area(b, r), "iscrowd": int(crowd)})
             base = int(r.image_id) * 1000 + _MAX_KEPT
             for j, b in enumerate(r.ignore_boxes):
@@ -298,7 +321,7 @@ class KaistSplit:
                     annotations.append({"id": base + 2 * j + c, "image_id": int(r.image_id),
                                         "category_id": cid, "bbox": [float(v) for v in b],
                                         "area": _area(b, r), "iscrowd": 1})
-        categories = [{"id": KAIST_LABEL_TO_CATEGORY_ID[k], "name": n} for k, n in enumerate(KAIST_CLASS_NAMES)]
+        categories = [{"id": label_to_cat[k], "name": n} for k, n in enumerate(self.class_names)]
         return {"images": images, "annotations": annotations, "categories": categories}
 
 

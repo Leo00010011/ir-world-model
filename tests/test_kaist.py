@@ -698,3 +698,95 @@ class TestAugRegConfigs:
                           ("kaist_dinopca_augpt_rgb", "visible"), ("kaist_dinopca_augpt_ir", "lwir")]:
             (ln,) = [x for x in lines if f"kaist={head} " in x]
             assert f"IRWM_STAGE_KAIST_CAMERAS={cam}" in ln and "--time=270" in ln
+
+
+class TestLongSchedule:
+    """100-epoch versions of the augreg heads (user, 2026-12-01): only the schedule changes."""
+
+    @pytest.mark.parametrize("v,src", [("aug", None), ("augpt", "det")])
+    @pytest.mark.parametrize("m,modality", [("rgb", "rgb"), ("ir", "thermal")])
+    def test_heads(self, irwm_env, v, src, m, modality):
+        long = _compose([f"kaist=kaist_dinopca_{v}100_{m}"])
+        short = _compose([f"kaist=kaist_dinopca_{v}_{m}"])
+        _entry().check_config(long)
+        assert long.name == f"kaist_dinopca_{v}100_{m}" and long.modality == modality
+        assert long.pretrained.name == (None if src is None else f"det_{m}")
+        assert long.trainer.max_epochs == 100 and long.optim.lr_drop_epoch == 75
+        assert long.trainer.check_val_every_n_epoch == 10
+        assert long.kaist.merge_cyclist and long.detector.num_classes == 1
+        if src is not None:
+            assert list(long.pretrained.class_map) == [0]  # FLIR person -> person
+        for key in ("data", "encoder"):
+            assert long[key] == short[key]
+        for key in ("detector", "pretrained"):
+            drop = {"num_classes"} if key == "detector" else {"class_map"}
+            assert {k: x for k, x in long[key].items() if k not in drop} == \
+                {k: x for k, x in short[key].items() if k not in drop}
+        assert {k: v_ for k, v_ in long.optim.items() if k != "lr_drop_epoch"} == \
+            {k: v_ for k, v_ in short.optim.items() if k != "lr_drop_epoch"}
+
+    def test_frozen_names(self):
+        from irwm.detection.frozen import FROZEN_DATASET, FROZEN_MODALITY
+
+        for v in ("aug100", "augpt100"):
+            assert FROZEN_DATASET[f"kaist_dinopca_{v}_ir"] == "kaist" and FROZEN_MODALITY[f"kaist_dinopca_{v}_ir"] == "thermal"
+            assert FROZEN_MODALITY[f"kaist_dinopca_{v}_rgb"] == "rgb"
+
+    def test_launcher_dry_run(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("IRWM_CKPT_ROOT", "TIME")}
+        out = subprocess.run(["bash", "slurm/train_kaist_augreg.sh", "ctcomp3", "--long", "--only", "scratch",
+                              "--dry-run"], cwd=REPO, capture_output=True, text=True,
+                             env={**env, "IRWM_CKPT_ROOT": "/nonexistent"}, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert len(lines) == 2
+        for head, cam in [("kaist_dinopca_aug100_rgb", "visible"), ("kaist_dinopca_aug100_ir", "lwir")]:
+            (ln,) = [x for x in lines if f"kaist={head} " in x]
+            assert f"IRWM_STAGE_KAIST_CAMERAS={cam}" in ln and "--time=900" in ln
+
+    def test_launcher_pretrained_map(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("IRWM_CKPT_ROOT", "TIME")}
+        out = subprocess.run(["bash", "slurm/train_kaist_augreg.sh", "ctcomp3", "--long", "--only", "pretrained",
+                              "--rgb-pretrained", "aligned_dinopca_rgb", "--dry-run"], cwd=REPO, capture_output=True,
+                             text=True, env={**env, "IRWM_CKPT_ROOT": "/nonexistent"}, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert len(lines) == 2 and all("pretrained.class_map=\\[0\\]" in ln for ln in lines)
+        assert any("kaist=kaist_dinopca_augpt100_rgb " in ln and "pretrained.name=aligned_dinopca_rgb" in ln
+                   for ln in lines)
+
+    def test_bad_num_classes(self, irwm_env):
+        with pytest.raises(ValueError, match="num_classes"):
+            _entry().check_config(_compose(["kaist=kaist_dinopca_aug100_ir", "detector.num_classes=2"]))
+        with pytest.raises(ValueError, match="class_map"):
+            _entry().check_config(_compose(["kaist=kaist_dinopca_augpt100_ir", "pretrained.class_map=[0,1]"]))
+
+
+class TestMergeCyclist:
+    """kaist.merge_cyclist (user, 2026-12-01): cyclists are persons, one class."""
+
+    def test_split(self, tiny_kaist):
+        two = _split(tiny_kaist, split="val")
+        one = KaistSplit.load("thermal", "val", tiny_kaist["root"], tiny_kaist["paired"], merge_cyclist=True)
+        assert one.class_names == ("person",) and one.label_to_category_id == {0: 1}
+        assert one.subset(one.image_ids()[:2]).class_names == ("person",)
+        n_cyclist = sum(int((r.labels == 1).sum()) for r in two)
+        assert n_cyclist > 0
+        for r1, r2 in zip(one, two):
+            assert (r1.labels == 0).all() and np.array_equal(r1.boxes, r2.boxes)
+            assert np.array_equal(r1.ignore_boxes, r2.ignore_boxes)
+        gt = one.to_coco_gt()
+        assert gt["categories"] == [{"id": 1, "name": "person"}]
+        assert {a["category_id"] for a in gt["annotations"]} == {1}
+        kept = [a for a in gt["annotations"] if not a["iscrowd"]]
+        assert len(kept) == sum(len(r.boxes) for r in two)
+        assert coco_map(gt, _perfect(gt), class_names=("person",))["AP"] == pytest.approx(1.0)
+        # occlusion GT: former cyclists (never occluded) are crowd like unoccluded persons
+        cyclist_ids = {int(aid) for r in two for aid, lab in zip(r.ann_ids, r.labels) if lab == 1}
+        occ = {a["id"]: a for a in one.to_coco_gt(occlusion=(1, 2))["annotations"]}
+        assert all(occ[i]["iscrowd"] for i in cyclist_ids)
+
+    def test_datamodule(self, tiny_kaist):
+        dm = _dm(tiny_kaist, merge_cyclist=True, train_eval_stride=1)
+        assert dm.train_set.split.class_names == ("person",)
+        for gt in (dm.val_gt, dm.train_eval_gt, *dm.val_variants.values(), dm.val_subsets["nonempty"]["gt"]):
+            assert [c["name"] for c in gt["categories"]] == ["person"]
+        assert all((labels == 0).all() for _, labels in dm.train_set._targets)
