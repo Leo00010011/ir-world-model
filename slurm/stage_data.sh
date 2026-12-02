@@ -10,7 +10,9 @@
 #   kaist-cvpr15            KAIST images (2026-11-27): imageSets/ + only the frames listed in
 #                           imageSets/$IRWM_STAGE_KAIST_LIST (default train-all-04.txt) for the cameras in
 #                           $IRWM_STAGE_KAIST_CAMERAS (default "lwir visible"); all 37 GB are never copied
-#   kaist-paired            KAIST-Paired annotations: annotations/ .txt of the same frames and cameras
+#   kaist-paired            KAIST-Paired annotations: annotations/ .txt of the same frames and cameras, or of
+#                           the frames of $IRWM_STAGE_KAIST_ANN_LIST when set (e.g. images of a clip set, labels
+#                           of test-all-20). Either list may be an absolute path to a file in imageSets format.
 # e.g. IRWM_STAGE_DATASETS="aligned/align" source slurm/stage_data.sh
 #      IRWM_STAGE_DATASETS="kaist-cvpr15 kaist-paired" IRWM_STAGE_KAIST_CAMERAS=lwir source slurm/stage_data.sh
 # Afterwards IRWM_DATA_ROOT holds ONLY the staged datasets: stage everything the job reads.
@@ -31,10 +33,12 @@ _irwm_copy_parallel() {
     return "${rc}"
 }
 
-# _irwm_kaist_files <prefix> <ext>: relative paths "<prefix>/setXX/VYYY/<cam>/I#####.<ext>" of every
-# frame in the KAIST image list (CRLF line endings are stripped), for each staged camera, one per line.
+# _irwm_kaist_files <prefix> <ext> [list]: relative paths "<prefix>/setXX/VYYY/<cam>/I#####.<ext>" of every
+# frame in the KAIST list (CRLF line endings are stripped), for each staged camera, one per line. [list] defaults
+# to $IRWM_STAGE_KAIST_LIST (default train-all-04.txt): a name in kaist-cvpr15/imageSets/ or an absolute path.
 _irwm_kaist_files() {
-    local list="${IRWM_DATA_ROOT}/kaist-cvpr15/imageSets/${IRWM_STAGE_KAIST_LIST:-train-all-04.txt}"
+    local list="${3:-${IRWM_STAGE_KAIST_LIST:-train-all-04.txt}}"
+    [[ "${list}" == /* ]] || list="${IRWM_DATA_ROOT}/kaist-cvpr15/imageSets/${list}"
     [[ -f "${list}" ]] || { echo "[stage] KAIST list ${list} not found" >&2; return 1; }
     awk -v p="$1" -v e="$2" -v cams="${IRWM_STAGE_KAIST_CAMERAS:-lwir visible}" '
         BEGIN { n = split(cams, c, " ") }
@@ -83,7 +87,7 @@ _irwm_stage_one() {
                 _irwm_kaist_files images jpg > "${list}" || return 1
                 find "${src}/imageSets" -maxdepth 1 -type f -printf 'imageSets/%f\n' >> "${list}"
             else
-                _irwm_kaist_files annotations txt > "${list}" || return 1
+                _irwm_kaist_files annotations txt "${IRWM_STAGE_KAIST_ANN_LIST:-}" > "${list}" || return 1
             fi
             _irwm_copy_listed "${src}" "${dst}" "${list}" >&2 || { rm -f "${list}"; return 1; }
             wc -l < "${list}"
@@ -100,7 +104,7 @@ _irwm_need_kb() {  # _irwm_need_kb <name> <src>: KB that will be copied
     case "$1" in
         aligned/align) du -sck "$2"/*.txt "$2/JPEGImages" "$2/Annotations" | tail -1 | cut -f1 ;;
         kaist-cvpr15) echo $(( $(_irwm_kaist_files images jpg | wc -l) * 250 )) ;;  # <= 250 KB per frame (37 GB / 190k)
-        kaist-paired) echo $(( $(_irwm_kaist_files annotations txt | wc -l) * 4 )) ;;
+        kaist-paired) echo $(( $(_irwm_kaist_files annotations txt "${IRWM_STAGE_KAIST_ANN_LIST:-}" | wc -l) * 4 )) ;;
         *) du -sk "$2" | cut -f1 ;;
     esac
 }

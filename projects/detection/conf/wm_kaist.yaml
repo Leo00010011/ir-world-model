@@ -1,0 +1,30 @@
+# DINO-Foresight on KAIST condition-D clips (user, 2026-12-02): per clip, the 4 context frames + the target are
+# encoded once; the world model forecasts the target from the context; L1 maps (pred vs real, copy-last vs real)
+# and the frozen KAIST heads' detections on real / predicted / copy-last features are saved. No scoring here.
+# Launcher: slurm/wm_kaist.sh (stages the clip frames of both cameras + the KAIST-Paired test annotations):
+#   bash slurm/wm_kaist.sh ctcomp3
+#   bash slurm/wm_kaist.sh ctcomp3 'heads.rgb=[kaist_dinopca_aug100_rgb]' 'heads.thermal=[kaist_dinopca_aug100_ir]'
+# Outputs are write-once: a rerun stops before loading anything unless overwrite=true.
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: worldmodel
+
+clip_set: kaist_test_D_s4_c4f1   # irwm/data/clip_sets: condition D, 5 Hz (stride 4), 4 context + 1 target, 1400 clips
+heads:                           # camera -> frozen KAIST heads run on that camera's features (all share one encoder)
+  rgb: [kaist_dinopca_aug_rgb]
+  thermal: [kaist_dinopca_aug_ir]
+variants: [real, pred, copy_last]  # feature maps the heads run on; copy_last = last context frame (naive baseline)
+batch_size: 8              # clips per batch (x5 frames encoded); no output depends on it beyond fp16 noise
+num_workers: ${cluster.num_workers}
+device: cuda
+wm_autocast: true          # DINO-Foresight under fp16 autocast, as the reference 16-mixed (TechStack §3.3)
+msda: cuda                 # detrex deformable attention: cuda (compiled op, cluster) | auto | pytorch
+overwrite: false
+log_every: 20              # progress line every N batches (0: off)
+max_clips: null            # smoke runs only: first N clips, written under <clip_set>-first<N>/
