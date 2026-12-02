@@ -47,10 +47,14 @@ _irwm_kaist_files() {
 }
 
 # _irwm_copy_listed <src> <dst> <list file>: copy the listed relative paths, one tar pipe per set, in parallel.
+# Every destination directory is created first: parallel extracting tars racing to create the same parent
+# directory fail with "Cannot open: No such file or directory" (seen on ctcomp3, job 5541053). Files directly
+# under a top-level directory (imageSets/*.txt) form one part, not one part each.
 _irwm_copy_listed() {
     local src="$1" dst="$2" list="$3" part pids=() rc=0 p
     local parts; parts="$(mktemp -d)"
-    awk -v d="${parts}" '{ split($0, f, "/"); print > (d "/" f[2]) }' "${list}"
+    awk -F/ 'NF > 1 { NF--; print }' OFS=/ "${list}" | sort -u | (cd "${dst}" && xargs -r mkdir -p) || return 1
+    awk -v d="${parts}" '{ n = split($0, f, "/"); print > (d "/" (n > 2 ? f[2] : f[1])) }' "${list}"
     for part in "${parts}"/*; do
         ( tar -C "${src}" -cf - -T "${part}" | tar -C "${dst}" -xf - ) &
         pids+=($!)
