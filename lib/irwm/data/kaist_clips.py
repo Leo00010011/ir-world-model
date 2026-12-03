@@ -73,7 +73,19 @@ class KaistClip:
 
     def file_name(self, k: int, modality: str) -> str:
         """Path of frame ``k`` of the clip relative to ``kaist_root()``, e.g. ``images/set06/V000/lwir/I00019.jpg``."""
-        return f"images/{self.set_name}/{self.video}/{CAMERA[modality]}/I{self.frames[k]:05d}.jpg"
+        return frame_file_name(self.set_name, self.video, self.frames[k], modality)
+
+    def frames_back(self, n_back: int, stride: int) -> tuple[int, ...] | None:
+        """The clip's frames with ``n_back`` extra steps of context before it (same target), or ``None`` if the
+        video starts too late: ``(t - n_back·s, …, t - s, t, …, target)``. Used by multi-step roll-outs that keep the
+        annotated target and start the context earlier (``projects/detection/wm_kaist_rollout.py``)."""
+        first = self.frames[0] - n_back * stride
+        return None if first < 0 else tuple(range(first, self.frames[0], stride)) + self.frames
+
+
+def frame_file_name(set_name: str, video: str, frame: int, modality: str) -> str:
+    """``images/<set>/<video>/<camera>/I#####.jpg`` relative to ``kaist_root()``."""
+    return f"images/{set_name}/{video}/{CAMERA[modality]}/I{frame:05d}.jpg"
 
 
 # --------------------------------------------------------------------------- pure selection rule
@@ -139,6 +151,11 @@ class KaistClipSet:
         """Every frame used by any clip as ``setXX/VYYY/I#####`` (imageSets format), sorted and unique."""
         return sorted({f"{c.set_name}/{c.video}/I{f:05d}" for c in self.clips for f in c.frames})
 
+    def frame_entries_back(self, n_back: int) -> list[str]:
+        """``frame_entries`` of every clip extended ``n_back`` steps back (clips that do not fit are skipped)."""
+        ext = [(c, c.frames_back(n_back, self.stride)) for c in self.clips]
+        return sorted({f"{c.set_name}/{c.video}/I{f:05d}" for c, fr in ext if fr is not None for f in fr})
+
     def to_json(self) -> dict:
         body = {
             "format": FORMAT, "name": self.name, "fps": FPS, "stride": self.stride, "clip_len": self.clip_len,
@@ -199,10 +216,23 @@ def build_clip_set(stride: int = DEFAULT_STRIDE, clip_len: int = DEFAULT_CLIP_LE
 
 
 if __name__ == "__main__":
+    import argparse
     from collections import Counter
 
     from irwm.utils.paths import load_env
 
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--back", type=int, default=0,
+                    help="write <name>_back<N>_frames.txt of the committed set extended N steps back, then exit")
+    args = ap.parse_args()
+    if args.back:
+        cs = KaistClipSet.load()
+        out = CLIP_SETS_DIR / f"{cs.name}_back{args.back}_frames.txt"
+        entries = cs.frame_entries_back(args.back)
+        out.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        n = sum(c.frames_back(args.back, cs.stride) is not None for c in cs)
+        print(f"{cs.name} back {args.back}: {n}/{len(cs)} clips fit, {len(entries)} frames -> {out}")
+        raise SystemExit
     load_env()
     cs = build_clip_set()
     js, txt = cs.save()
