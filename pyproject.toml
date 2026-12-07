@@ -10,6 +10,8 @@ dev = ["pytest>=8"]
 notebook = [
     "ipykernel>=7.4.0",
     "matplotlib>=3.8",
+    "mcap>=1.7.0",
+    "mcap-ros2-support>=0.7.0",
 ]
 
 [tool.uv]
