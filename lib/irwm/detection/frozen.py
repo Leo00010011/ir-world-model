@@ -6,13 +6,14 @@ and, for the aligned FLIR v1 backbone ablation (F18, Roadmap Phase 2b),
 (2026-11-27) ``kaist_dinopca_{rgb,ir}``, plus the 2026-11-30 KAIST variants ``kaist_dinopca_aug_{rgb,ir}``
 (augmentation + stronger regularisation, from scratch) and ``kaist_dinopca_augpt_{rgb,ir}`` (the same,
 initialised from the FLIR v2 heads ``det_rgb`` / ``det_ir``), and their 100-epoch versions (2026-12-01)
-``kaist_dinopca_aug100_{rgb,ir}`` / ``kaist_dinopca_augpt100_{rgb,ir}`` (lr ×0.1 from epoch 75). Layout::
+``kaist_dinopca_aug100_{rgb,ir}`` / ``kaist_dinopca_augpt100_{rgb,ir}`` (lr ×0.1 from epoch 75), and for
+CMHT (2026-12-07; car / van / truck, KAIST baseline recipe) ``cmht_dinopca_{rgb,ir}``. Layout::
 
     $IRWM_CKPT_ROOT/detection/frozen/<name>/
     ├── head.pt     # DINODetector state_dict (keys "detr.*"), fp32 master weights of 16-mixed training
     └── meta.json   # modality, dataset, precision "16-mixed", source checkpoint, val metrics, hyperparameters, SHA-256
 
-``meta["dataset"]`` is ``"flir_v2"``, ``"aligned_v1"`` or ``"kaist"``; metas written before it existed are
+``meta["dataset"]`` is ``"flir_v2"``, ``"aligned_v1"``, ``"kaist"`` or ``"cmht"``; metas written before it existed are
 FLIR v2 (``frozen_meta`` fills the default). ``aligned_mae_*`` heads (detrex's stock ViTDet,
 ``meta["detector"]["arch"] == "vitdet_mae"``) are not ``DINODetector``s and have their own loader.
 
@@ -40,15 +41,18 @@ ALIGNED_BACKBONES: tuple[str, ...] = ("dinopca", "dino3072", "mae")
 KAIST_BACKBONES: tuple[str, ...] = ("dinopca",)
 # 2026-11-27 recipe, +aug/reg, +aug/reg from FLIR v2, and both on the 100-epoch schedule (2026-12-01)
 KAIST_VARIANTS: tuple[str, ...] = ("", "_aug", "_augpt", "_aug100", "_augpt100")
+CMHT_BACKBONES: tuple[str, ...] = ("dinopca",)
+CMHT_VARIANTS: tuple[str, ...] = ("",)  # the 2026-11-27 KAIST baseline recipe (user, 2026-12-07)
 _SUFFIX_MODALITY: dict[str, str] = {"rgb": "rgb", "ir": "thermal"}
 FROZEN_NAMES: tuple[str, ...] = ("det_rgb", "det_ir") + tuple(
     f"aligned_{b}_{m}" for b in ALIGNED_BACKBONES for m in _SUFFIX_MODALITY) + tuple(
-    f"kaist_{b}{v}_{m}" for b in KAIST_BACKBONES for v in KAIST_VARIANTS for m in _SUFFIX_MODALITY)
+    f"kaist_{b}{v}_{m}" for b in KAIST_BACKBONES for v in KAIST_VARIANTS for m in _SUFFIX_MODALITY) + tuple(
+    f"cmht_{b}{v}_{m}" for b in CMHT_BACKBONES for v in CMHT_VARIANTS for m in _SUFFIX_MODALITY)
 FROZEN_MODALITY: dict[str, str] = {n: _SUFFIX_MODALITY[n.rsplit("_", 1)[1]] for n in FROZEN_NAMES}
-_PREFIX_DATASET: dict[str, str] = {"aligned_": "aligned_v1", "kaist_": "kaist"}
+_PREFIX_DATASET: dict[str, str] = {"aligned_": "aligned_v1", "kaist_": "kaist", "cmht_": "cmht"}
 FROZEN_DATASET: dict[str, str] = {
     n: next((d for p, d in _PREFIX_DATASET.items() if n.startswith(p)), "flir_v2") for n in FROZEN_NAMES}
-DATASETS: tuple[str, ...] = ("flir_v2", "aligned_v1", "kaist")
+DATASETS: tuple[str, ...] = ("flir_v2", "aligned_v1", "kaist", "cmht")
 PRECISION = "16-mixed"
 MAE_ARCH = "vitdet_mae"
 _PREFIX = "detector."

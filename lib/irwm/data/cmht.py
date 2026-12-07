@@ -21,12 +21,14 @@ in the index; clip builders must step by log time, not by frame number, to see t
   LiDAR boxes into each camera. A label message has the exact log time of its image. Each camera
   trains and scores on its own boxes (as in KAIST-Paired). All labels are kept, including the ≈ 10 % of
   night-drive IR frames whose boxes look shifted (user, 2026-12-07).
-- **Label space (user, 2026-12-07):** car = 0 (Car, Van, LongVehicle), truck = 1 (Truck), bus = 2 (Bus),
-  pedestrian = 3 (Pedestrian, BicycleRider, BabyCart); COCO category ids 1..4. ``FireHydrant`` boxes
-  are dropped (background). Any other class raises. There are no ignore regions (``ignore_boxes`` is
-  always empty; it exists for the shared data-module code).
-- **Frames:** only frames with a label message are in a split. A labelled frame with zero boxes is a
-  negative frame. Unlabelled frames are extracted but never in a detection split.
+- **Label space (user, 2026-12-07, revised the same day to study car / van / truck classification):**
+  car = 0 (Car), van = 1 (Van), truck = 2 (Truck); COCO category ids 1..3. ``LongVehicle``, ``Bus``,
+  ``Pedestrian``, ``BicycleRider`` and ``BabyCart`` are **ignore regions** (``IGNORE_CLASSES``, the FLIR /
+  KAIST convention): neither targets nor background, crowd in the COCO GT. ``FireHydrant`` boxes are
+  dropped (background). Any other class raises. The first mapping (car = Car+Van+LongVehicle, truck,
+  bus, pedestrian) was replaced before any head was trained on it.
+- **Frames:** only frames with a label message are in a split. A labelled frame with no box at all
+  (kept or ignore) is a negative frame. Unlabelled frames are extracted but never in a detection split.
 - **Splits (user, 2026-12-07):** by time, per drive, on the drive's MCAP time span. Trim 15 s at both
   ends (the car starts / stops), then 70 % train, 30 s gap, 10 % val, 30 s gap, 20 % test of what is
   left. ``night_rain_2`` (67 s) is too short to split: all of it, after the trim, is train. The windows
@@ -35,7 +37,9 @@ in the index; clip builders must step by log time, not by frame number, to see t
   clipping is dropped and counted in ``CmhtSplit.n_degenerate``.
 - **ids:** ``image_id = drive_no·10⁶ + frame`` with ``drive_no`` 1..4 in ``DRIVES`` order and ``frame``
   the position of the image in its camera's stream (by log time). Unique within a modality; the same
-  id in the two cameras is **not** the same instant. ``ann_id = image_id·1000 + k``.
+  id in the two cameras is **not** the same instant. ``ann_id = image_id·1000 + k`` for kept boxes
+  (k < 500) and ``image_id·1000 + 500 + 3j + c`` for ignore box ``j`` emitted under category index ``c``
+  (j < 166), as in ``irwm.data.kaist``.
 
 Metadata loading never decodes images. Pixels come back at native resolution as ``uint8``:
 ``[H, W, 3]`` for RGB, ``[H, W]`` for thermal.
@@ -45,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
@@ -61,6 +66,7 @@ from irwm.utils.paths import cache_root, data_root
 
 CMHT_DIRNAME = "cmht-autonomous-driving"  # raw MCAPs: $IRWM_DATA_ROOT/<this>/data/<drive>.mcap
 CMHT_FRAMES_DIRNAME = "cmht/frames"  # extraction: $IRWM_CACHE_ROOT/<this>/<drive>/
+FRAMES_ROOT_ENV = "IRWM_CMHT_FRAMES_ROOT"  # overrides it (a node-local staged copy)
 INDEX_FORMAT = 1
 
 DRIVES: tuple[str, ...] = ("dusk_clear_0", "night_rain_0", "night_rain_1", "night_rain_2")
@@ -73,15 +79,11 @@ IMAGE_TOPICS: dict[str, tuple[str, ...]] = {"rgb": ("/Camera", "/Cam_Image"), "t
 LABEL_TOPICS: dict[str, str] = {"rgb": "/Labels_2D_front", "thermal": "/Labels_2D_ir"}
 IMAGE_SIZE: dict[str, tuple[int, int]] = {"rgb": (1280, 720), "thermal": (640, 512)}  # (W, H)
 
-CMHT_CLASS_NAMES: tuple[str, ...] = ("car", "truck", "bus", "pedestrian")
+CMHT_CLASS_NAMES: tuple[str, ...] = ("car", "van", "truck")
 CMHT_NUM_CLASSES: int = len(CMHT_CLASS_NAMES)
 CMHT_LABEL_TO_CATEGORY_ID: dict[int, int] = {k: k + 1 for k in range(CMHT_NUM_CLASSES)}
-SOURCE_TO_LABEL: dict[str, int] = {
-    "Car": 0, "Van": 0, "LongVehicle": 0,
-    "Truck": 1,
-    "Bus": 2,
-    "Pedestrian": 3, "BicycleRider": 3, "BabyCart": 3,
-}
+SOURCE_TO_LABEL: dict[str, int] = {"Car": 0, "Van": 1, "Truck": 2}
+IGNORE_CLASSES: frozenset[str] = frozenset({"LongVehicle", "Bus", "Pedestrian", "BicycleRider", "BabyCart"})
 DROPPED_CLASSES: frozenset[str] = frozenset({"FireHydrant"})
 
 CmhtSplitName = Literal["train", "val", "test"]
@@ -90,7 +92,7 @@ SPLIT_TRIM_S = 15.0
 SPLIT_GAP_S = 30.0
 SPLIT_FRACTIONS: dict[str, float] = {"train": 0.7, "val": 0.1, "test": 0.2}
 _SPLITS_DIR = Path(__file__).with_name("cmht_splits")
-_MAX_KEPT = 1000  # ann_id = image_id * 1000 + k
+_MAX_KEPT = 500  # ann_id = image_id * 1000 + k (kept) | + 500 + 3j + c (ignore j, category c)
 
 
 def cmht_raw_root() -> Path:
@@ -99,8 +101,12 @@ def cmht_raw_root() -> Path:
 
 
 def cmht_frames_root() -> Path:
-    """``$IRWM_CACHE_ROOT/cmht/frames`` (the extraction). Existence is not checked."""
-    return cache_root() / CMHT_FRAMES_DIRNAME
+    """The extraction: ``$IRWM_CMHT_FRAMES_ROOT`` if set, else ``$IRWM_CACHE_ROOT/cmht/frames``. Not checked.
+
+    ``IRWM_CMHT_FRAMES_ROOT`` is set by ``slurm/stage_data.sh`` (``cmht-frames``) at a node-local copy.
+    """
+    override = os.environ.get(FRAMES_ROOT_ENV, "").strip()
+    return Path(override).expanduser() if override else cache_root() / CMHT_FRAMES_DIRNAME
 
 
 def image_id_of(drive: str, frame: int) -> int:
@@ -239,7 +245,7 @@ def frame_times(drive: str, modality: Modality, root: Path | None = None) -> np.
 
 @dataclass(frozen=True)
 class CmhtRecord:
-    """One labelled CMHT frame of one camera, with its kept boxes.
+    """One labelled CMHT frame of one camera, with its kept and ignore boxes.
 
     Boxes are COCO ``xywh`` in native pixels, clipped to the frame, in message order.
     """
@@ -254,7 +260,8 @@ class CmhtRecord:
     ann_ids: np.ndarray  # int64 [N]
     object_ids: np.ndarray  # int64 [N], the 3D tracklet id (shared across cameras and time)
     source_classes: tuple[str, ...]  # [N], the dataset's class names before merging
-    ignore_boxes: np.ndarray  # float32 [0, 4]: CMHT has no ignore regions
+    ignore_boxes: np.ndarray  # float32 [M, 4]: IGNORE_CLASSES boxes (LongVehicle, Bus, Pedestrian, ...)
+    ignore_classes: tuple[str, ...]  # [M], their source class names
     drive: str
     frame: int
     log_time_ns: int
@@ -269,31 +276,47 @@ def _clip(cx: float, cy: float, w: float, h: float, W: int, H: int) -> tuple[flo
     return x0, y0, x1 - x0, y1 - y0
 
 
-def parse_labels(dets: Iterable[Iterable[Any]], width: int, height: int
-                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[str, ...], int, int]:
-    """``(boxes [N,4] xywh, labels [N], object_ids [N], source_classes, n_degenerate, n_dropped)``.
+@dataclass(frozen=True)
+class ParsedLabels:
+    """``parse_labels`` output: kept boxes (with labels, object ids, source classes) and ignore boxes."""
 
-    ``dets`` rows are ``[class, object_id, cx, cy, w, h]`` (index.json). Raises on an unknown class.
-    """
-    boxes, labels, oids, classes, n_degenerate, n_dropped = [], [], [], [], 0, 0
+    boxes: np.ndarray  # float32 [N, 4] xywh
+    labels: np.ndarray  # int64 [N]
+    object_ids: np.ndarray  # int64 [N]
+    source_classes: tuple[str, ...]  # [N]
+    ignore_boxes: np.ndarray  # float32 [M, 4] xywh
+    ignore_classes: tuple[str, ...]  # [M]
+    n_degenerate: int  # kept or ignore boxes with no area left after clipping
+    n_dropped: int  # DROPPED_CLASSES boxes
+
+
+def parse_labels(dets: Iterable[Iterable[Any]], width: int, height: int) -> ParsedLabels:
+    """Map one frame's ``[class, object_id, cx, cy, w, h]`` rows (index.json). Raises on an unknown class."""
+    boxes, labels, oids, classes, ignore, ignore_classes, n_degenerate, n_dropped = [], [], [], [], [], [], 0, 0
     for cls, oid, cx, cy, w, h in dets:
         if cls in DROPPED_CLASSES:
             n_dropped += 1
             continue
-        if cls not in SOURCE_TO_LABEL:
+        if cls not in SOURCE_TO_LABEL and cls not in IGNORE_CLASSES:
             raise ValueError(f"unknown CMHT class {cls!r}")
         box = _clip(float(cx), float(cy), float(w), float(h), width, height)
         if box is None:
             n_degenerate += 1
             continue
+        if cls in IGNORE_CLASSES:
+            ignore.append(box)
+            ignore_classes.append(cls)
+            continue
         boxes.append(box)
         labels.append(SOURCE_TO_LABEL[cls])
         oids.append(int(oid))
         classes.append(cls)
-    if len(boxes) >= _MAX_KEPT:
-        raise ValueError(f"{len(boxes)} boxes exceed the ann_id scheme")
-    return (np.asarray(boxes, dtype=np.float32).reshape(-1, 4), np.asarray(labels, dtype=np.int64),
-            np.asarray(oids, dtype=np.int64), tuple(classes), n_degenerate, n_dropped)
+    if len(boxes) >= _MAX_KEPT or CMHT_NUM_CLASSES * len(ignore) > 1000 - _MAX_KEPT:
+        raise ValueError(f"{len(boxes)} kept / {len(ignore)} ignore boxes exceed the ann_id scheme")
+    return ParsedLabels(np.asarray(boxes, dtype=np.float32).reshape(-1, 4), np.asarray(labels, dtype=np.int64),
+                        np.asarray(oids, dtype=np.int64), tuple(classes),
+                        np.asarray(ignore, dtype=np.float32).reshape(-1, 4), tuple(ignore_classes),
+                        n_degenerate, n_dropped)
 
 
 class CmhtSplit:
@@ -348,23 +371,24 @@ class CmhtSplit:
                 t = int(times[frame])
                 if not lo <= t < hi:
                     continue
-                boxes, labels, oids, classes, bad, dropped = parse_labels(cam["labels"][key], W, H)
-                n_degenerate += bad
-                n_dropped += dropped
+                p = parse_labels(cam["labels"][key], W, H)
+                n_degenerate += p.n_degenerate
+                n_dropped += p.n_dropped
                 image_id = image_id_of(d, frame)
                 file_name = f"{d}/{modality}/{frame:06d}.png"
                 records.append(CmhtRecord(
                     image_id=image_id, file_name=file_name, path=(root / file_name).resolve(), width=W, height=H,
-                    boxes=boxes, labels=labels, ann_ids=image_id * 1000 + np.arange(len(labels), dtype=np.int64),
-                    object_ids=oids, source_classes=classes, ignore_boxes=np.zeros((0, 4), np.float32),
-                    drive=d, frame=frame, log_time_ns=t, lighting=LIGHTING[d],
+                    boxes=p.boxes, labels=p.labels,
+                    ann_ids=image_id * 1000 + np.arange(len(p.labels), dtype=np.int64),
+                    object_ids=p.object_ids, source_classes=p.source_classes, ignore_boxes=p.ignore_boxes,
+                    ignore_classes=p.ignore_classes, drive=d, frame=frame, log_time_ns=t, lighting=LIGHTING[d],
                 ))
         records.sort(key=lambda r: r.image_id)
         return cls(modality, split, root, records, n_degenerate, n_dropped)
 
     @property
     def label_to_category_id(self) -> dict[int, int]:
-        """Label → COCO category id: ``{0: 1, 1: 2, 2: 3, 3: 4}``."""
+        """Label → COCO category id: ``{0: 1, 1: 2, 2: 3}``."""
         return dict(CMHT_LABEL_TO_CATEGORY_ID)
 
     def __len__(self) -> int:
@@ -400,23 +424,34 @@ class CmhtSplit:
         return CmhtImageDataset(self, transform)
 
     def to_coco_gt(self, area: Literal["normalised", "native"] = "normalised") -> dict:
-        """COCO ground truth over car / truck / bus / pedestrian (ids 1..4), no crowd. JSON-serialisable.
+        """COCO ground truth over car / van / truck (ids 1..3), ignore regions as crowd. JSON-serialisable.
+
+        Ignore boxes are emitted once per category with ``iscrowd: 1`` (COCOeval matches crowd only
+        within a category), so a detection of any class on a bus or pedestrian is neither TP nor FP.
 
         ``normalised`` areas are rescaled to a 640×512 frame (TechStack §3.4), so RGB (1280×720) and
         thermal size buckets cover comparable objects.
         """
         if area not in ("normalised", "native"):
             raise ValueError(f"Unknown area {area!r}; expected 'normalised' or 'native'")
+        def _area(b: np.ndarray, r: CmhtRecord) -> float:
+            bw, bh = float(b[2]), float(b[3])
+            return normalised_area(bw, bh, r.width, r.height) if area == "normalised" else bw * bh
+
         images, annotations = [], []
         for r in self.records:
             images.append({"id": int(r.image_id), "file_name": r.file_name,
                            "width": int(r.width), "height": int(r.height)})
             for b, lab, aid in zip(r.boxes, r.labels, r.ann_ids):
-                bw, bh = float(b[2]), float(b[3])
-                a = normalised_area(bw, bh, r.width, r.height) if area == "normalised" else bw * bh
                 annotations.append({"id": int(aid), "image_id": int(r.image_id),
                                     "category_id": CMHT_LABEL_TO_CATEGORY_ID[int(lab)],
-                                    "bbox": [float(v) for v in b], "area": a, "iscrowd": 0})
+                                    "bbox": [float(v) for v in b], "area": _area(b, r), "iscrowd": 0})
+            base = int(r.image_id) * 1000 + _MAX_KEPT
+            for j, b in enumerate(r.ignore_boxes):
+                for c in range(CMHT_NUM_CLASSES):  # COCOeval matches crowd only within a category
+                    annotations.append({"id": base + CMHT_NUM_CLASSES * j + c, "image_id": int(r.image_id),
+                                        "category_id": CMHT_LABEL_TO_CATEGORY_ID[c], "bbox": [float(v) for v in b],
+                                        "area": _area(b, r), "iscrowd": 1})
         categories = [{"id": CMHT_LABEL_TO_CATEGORY_ID[k], "name": n} for k, n in enumerate(CMHT_CLASS_NAMES)]
         return {"images": images, "annotations": annotations, "categories": categories}
 

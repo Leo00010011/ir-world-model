@@ -85,18 +85,23 @@ def test_parse_labels_mapping_clip_and_drop():
             ["Truck", 4, 10, 10, 4, 4], ["Bus", 5, 20, 20, 4, 4], ["Pedestrian", 6, 30, 30, 2, 8],
             ["BicycleRider", 7, 40, 40, 2, 8], ["BabyCart", 8, 50, 50, 2, 2], ["FireHydrant", 9, 60, 60, 2, 2],
             ["Car", 10, -50, -50, 10, 10]]  # fully outside: degenerate
-    boxes, labels, oids, classes, n_deg, n_drop = parse_labels(dets, 640, 512)
-    assert labels.tolist() == [0, 0, 0, 1, 2, 3, 3, 3]
-    assert oids.tolist() == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert classes[1] == "Van" and n_deg == 1 and n_drop == 1
-    np.testing.assert_allclose(boxes[0], [90, 95, 20, 10])
-    np.testing.assert_allclose(boxes[1], [0, 40, 20, 20])  # clipped at x = 0
+    p = parse_labels(dets, 640, 512)
+    assert p.labels.tolist() == [0, 1, 2]  # Car, Van, Truck
+    assert p.object_ids.tolist() == [1, 2, 4] and p.source_classes == ("Car", "Van", "Truck")
+    assert p.ignore_classes == ("LongVehicle", "Bus", "Pedestrian", "BicycleRider", "BabyCart")
+    assert p.n_degenerate == 1 and p.n_dropped == 1
+    np.testing.assert_allclose(p.boxes[0], [90, 95, 20, 10])
+    np.testing.assert_allclose(p.boxes[1], [0, 40, 20, 20])  # clipped at x = 0
+    np.testing.assert_allclose(p.ignore_boxes[0], [295, 295, 10, 10])
+    assert p.ignore_boxes.shape == (5, 4) and p.ignore_boxes.dtype == np.float32
+    empty = parse_labels([], 640, 512)
+    assert empty.boxes.shape == (0, 4) and empty.ignore_boxes.shape == (0, 4)
     with pytest.raises(ValueError, match="unknown CMHT class"):
         parse_labels([["Tram", 1, 1, 1, 1, 1]], 640, 512)
 
 
 def test_label_space():
-    assert CMHT_CLASS_NAMES == ("car", "truck", "bus", "pedestrian")
+    assert CMHT_CLASS_NAMES == ("car", "van", "truck")
     assert image_id_of("dusk_clear_0", 5) == 1_000_005 and image_id_of("night_rain_2", 0) == 4_000_000
 
 
@@ -227,15 +232,18 @@ def test_split_load_labelled_frames_in_window(extracted):
     tr = CmhtSplit.load("thermal", "train", out, drives=("dusk_clear_0",), split_set=doc)
     # train window = frames 0..2 (t < 250 ms); labelled: 1 (box) and 2 (negative)
     assert [r.frame for r in tr] == [1, 2]
-    assert tr.records[0].labels.tolist() == [0] and len(tr.records[1].boxes) == 0
+    assert tr.records[0].labels.tolist() == [1] and len(tr.records[1].boxes) == 0  # Van
     assert tr.records[0].image_id == image_id_of("dusk_clear_0", 1) and tr.records[0].lighting == "dusk"
     te = CmhtSplit.load("thermal", "test", out, drives=("dusk_clear_0",), split_set=doc)
     assert [r.frame for r in te] == [] and te.n_dropped == 0
     va = CmhtSplit.load("thermal", "val", out, drives=("dusk_clear_0",), split_set=doc)
-    assert [r.frame for r in va] == [4] and va.records[0].labels.tolist() == [2] and va.n_dropped == 1
+    # Bus = ignore region, FireHydrant dropped: no kept box
+    assert [r.frame for r in va] == [4] and va.records[0].labels.tolist() == [] and va.n_dropped == 1
+    assert va.records[0].ignore_classes == ("Bus",) and va.records[0].ignore_boxes.shape == (1, 4)
     # rgb frames fire 25 ms later: frame 2 at 225 ms is still train
     rgb = CmhtSplit.load("rgb", "train", out, drives=("dusk_clear_0",), split_set=doc)
-    assert [r.frame for r in rgb] == [1, 2] and rgb.records[0].labels.tolist() == [0, 3]
+    assert [r.frame for r in rgb] == [1, 2] and rgb.records[0].labels.tolist() == [0]
+    assert rgb.records[0].ignore_classes == ("Pedestrian",)
 
 
 def test_coco_gt_and_subset(extracted):
@@ -243,8 +251,11 @@ def test_coco_gt_and_subset(extracted):
     sp = CmhtSplit.load("rgb", "train", out, drives=("dusk_clear_0",), split_set=doc)
     gt = sp.to_coco_gt()
     assert [c["name"] for c in gt["categories"]] == list(CMHT_CLASS_NAMES)
-    assert [a["category_id"] for a in gt["annotations"]] == [1, 4]
-    assert all(a["iscrowd"] == 0 for a in gt["annotations"]) and len(gt["images"]) == 2
+    # the car, then the pedestrian ignore box once per category as crowd
+    assert [(a["category_id"], a["iscrowd"]) for a in gt["annotations"]] == [(1, 0), (1, 1), (2, 1), (3, 1)]
+    iid = sp.records[0].image_id
+    assert [a["id"] for a in gt["annotations"]] == [iid * 1000, iid * 1000 + 500, iid * 1000 + 501, iid * 1000 + 502]
+    assert len(gt["images"]) == 2
     a = gt["annotations"][0]
     assert a["area"] == pytest.approx(100 * 50 * (640 * 512) / (1280 * 720))
     assert sp.to_coco_gt("native")["annotations"][0]["area"] == pytest.approx(5000)
@@ -253,6 +264,36 @@ def test_coco_gt_and_subset(extracted):
     with pytest.raises(KeyError):
         sp.by_image_id(123)
     assert train_eval_ids(sp, 2) == [sp.records[0].image_id]
+
+
+def test_ignore_regions_in_scoring(extracted):
+    from irwm.detection.coco_val import coco_map
+
+    out, _, doc = extracted
+    sp = CmhtSplit.load("rgb", "train", out, drives=("dusk_clear_0",), split_set=doc)
+    gt = sp.to_coco_gt()
+    ids = [a["id"] for a in gt["annotations"]]
+    assert len(ids) == len(set(ids))
+    car = [a for a in gt["annotations"] if not a["iscrowd"]]
+    dets = [{"image_id": a["image_id"], "category_id": a["category_id"], "bbox": a["bbox"], "score": 0.9} for a in car]
+    assert coco_map(gt, dets, class_names=CMHT_CLASS_NAMES)["AP_car"] == pytest.approx(1.0)
+    # a car / van detection on the pedestrian (ignore region) is neither TP nor FP
+    ped = sp.records[0].ignore_boxes[0].tolist()
+    extra = dets + [{"image_id": sp.records[0].image_id, "category_id": c, "bbox": ped, "score": 0.95} for c in (1, 2)]
+    assert coco_map(gt, extra, class_names=CMHT_CLASS_NAMES)["AP_car"] == pytest.approx(1.0)
+    # the same detection on the negative frame is a false positive
+    fp = dets + [{"image_id": sp.records[1].image_id, "category_id": 1, "bbox": ped, "score": 0.95}]
+    assert coco_map(gt, fp, class_names=CMHT_CLASS_NAMES)["AP_car"] < 1.0
+
+
+def test_frames_root_env(monkeypatch, tmp_path):
+    from irwm.data.cmht import FRAMES_ROOT_ENV, cmht_frames_root
+
+    monkeypatch.setenv("IRWM_CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.delenv(FRAMES_ROOT_ENV, raising=False)
+    assert cmht_frames_root() == tmp_path / "cache" / "cmht" / "frames"
+    monkeypatch.setenv(FRAMES_ROOT_ENV, str(tmp_path / "staged"))
+    assert cmht_frames_root() == tmp_path / "staged"
 
 
 def test_image_dataset_and_detection_dataset(extracted):
@@ -269,6 +310,59 @@ def test_image_dataset_and_detection_dataset(extracted):
     assert th.image_dataset()[0]["image"].shape == (512, 640)
 
 
+def test_validate_car_van_truck(extracted, tmp_path):
+    """A real CPU ``Trainer.validate`` of a reduced DINO head (stub encoder) on the CMHT data module."""
+    import lightning as L
+    import torch
+    import torch.nn.functional as F
+    from lightning.pytorch.loggers import CSVLogger
+    from torch import nn
+
+    from irwm.data.cmht import CMHT_LABEL_TO_CATEGORY_ID
+    from irwm.detection.detrex_adapter import select_msda
+    from irwm.detection.lightning import DetectorModule
+
+    class StubEncoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            torch.manual_seed(0)
+            self.proj = nn.Linear(3, 1152)
+            self.requires_grad_(False)
+
+        def encode(self, x):
+            with torch.no_grad():
+                return self.proj(F.avg_pool2d(x, 14).permute(0, 2, 3, 1)).float().permute(0, 3, 1, 2).contiguous()
+
+    select_msda("auto")
+    out, _, doc = extracted
+    dm = CmhtDetectionDataModule(modality="rgb", root=out, drives=("dusk_clear_0",), split_set=doc,
+                                 batch_size=2, empty_ratio="all", train_eval_stride=1)
+    dm.setup()
+    reduced = {"num_queries": 100, "dn_number": 10, "transformer.encoder.num_layers": 1,
+               "transformer.decoder.num_layers": 2}
+    m = DetectorModule(detector={"in_channels": 1152, "in_proj": None, "stem_dim": 768, "num_classes": 3,
+                                 "overrides": reduced},
+                       encoder={"policy": "native", "kind": "dinopca", "precision": "fp16",
+                                "hub_version": "dinof_release", "attention": "sdpa"},
+                       optim={"lr": 1e-4, "betas": [0.9, 0.999], "weight_decay": 1e-4, "backbone_lr_factor": 1.0,
+                              "lr_drop_epoch": 15},
+                       encoder_module=StubEncoder(), val_gt=dm.val_gt, class_names=list(CMHT_CLASS_NAMES),
+                       label_to_category_id=dict(CMHT_LABEL_TO_CATEGORY_ID), val_variants=dm.val_variants,
+                       extra_eval=dm.extra_eval(), val_subsets=dm.val_subsets, val_negatives=dm.val_negatives)
+    m.detector.detr.select_box_nums_for_evaluation = 100
+    m.metrics_dir = tmp_path / "val_metrics"
+    trainer = L.Trainer(accelerator="cpu", devices=1, logger=CSVLogger(tmp_path, name="csv"),
+                        enable_progress_bar=False, enable_model_summary=False)
+    trainer.validate(m, datamodule=dm)
+    keys = set(trainer.callback_metrics)
+    for prefix in ("val", "train_eval"):
+        assert {f"{prefix}/AP", f"{prefix}/AP50", f"{prefix}/AP_car", f"{prefix}/AP_van", f"{prefix}/AP50_truck",
+                f"{prefix}_nonempty/AP"} <= keys, sorted(keys)
+    assert {"train_eval_empty/FPPI@0.3", "train_eval_empty/frac_fp@0.5_van"} <= keys
+    rec = json.loads((tmp_path / "val_metrics" / "epoch_000.json").read_text())
+    assert rec["metrics"] == rec["eval"]["val"]
+
+
 def test_data_module(extracted):
     out, _, doc = extracted
     dm = CmhtDetectionDataModule(modality="thermal", root=out, drives=("dusk_clear_0",), split_set=doc,
@@ -276,8 +370,9 @@ def test_data_module(extracted):
     dm.setup()
     assert dm.n_positive == 1 and dm.n_empty_pool == 1 and dm.train_epoch_size == 2
     assert len(dm.val_set) == 1 and dm.val_variants == {}
-    assert dm.val_subsets["nonempty"]["image_ids"] == [image_id_of("dusk_clear_0", 4)]
-    assert dm.class_names == CMHT_CLASS_NAMES and dm.label_to_category_id == {0: 1, 1: 2, 2: 3, 3: 4}
+    # val frame 4 holds only a Bus (ignore region): neither a non-empty nor an empty frame
+    assert dm.val_subsets["nonempty"]["image_ids"] == [] and dm.val_negatives["empty"] == []
+    assert dm.class_names == CMHT_CLASS_NAMES and dm.label_to_category_id == {0: 1, 1: 2, 2: 3}
     batch = next(iter(dm.train_dataloader()))
     assert batch["images"].shape == (1, 3, 448, 560)
     with pytest.raises(ValueError, match="unknown CMHT drives"):

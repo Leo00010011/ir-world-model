@@ -13,8 +13,13 @@
 #   kaist-paired            KAIST-Paired annotations: annotations/ .txt of the same frames and cameras, or of
 #                           the frames of $IRWM_STAGE_KAIST_ANN_LIST when set (e.g. images of a clip set, labels
 #                           of test-all-20). Either list may be an absolute path to a file in imageSets format.
+#   cmht-frames             CMHT extracted frames (2026-12-07). Source is the CACHE, not the data root:
+#                           $IRWM_CACHE_ROOT/cmht/frames/<drive>/index.json + <drive>/<modality>/*.png for the
+#                           modalities in $IRWM_STAGE_CMHT_MODALITIES (default "rgb thermal"). Also exports
+#                           IRWM_CMHT_FRAMES_ROOT (read by irwm.data.cmht.cmht_frames_root) at the copy.
 # e.g. IRWM_STAGE_DATASETS="aligned/align" source slurm/stage_data.sh
 #      IRWM_STAGE_DATASETS="kaist-cvpr15 kaist-paired" IRWM_STAGE_KAIST_CAMERAS=lwir source slurm/stage_data.sh
+#      IRWM_STAGE_DATASETS="cmht-frames" IRWM_STAGE_CMHT_MODALITIES=thermal source slurm/stage_data.sh
 # Afterwards IRWM_DATA_ROOT holds ONLY the staged datasets: stage everything the job reads.
 # $LOCAL_SCRATCH is wiped when the job ends: the copy is read-only input, never write results there.
 # Subdirectories are copied in parallel (the shared filesystem is latency-bound on small files).
@@ -64,6 +69,28 @@ _irwm_copy_listed() {
     return "${rc}"
 }
 
+# _irwm_cmht_parts <src>: "<drive>/<modality>" of every extracted drive (one with an index.json) and staged modality.
+_irwm_cmht_parts() {
+    local d m
+    for m in ${IRWM_STAGE_CMHT_MODALITIES:-rgb thermal}; do
+        [[ "${m}" == rgb || "${m}" == thermal ]] || { echo "[stage] bad CMHT modality '${m}' (rgb | thermal)" >&2; return 1; }
+    done
+    for d in "$1"/*/; do
+        d="$(basename "${d}")"
+        [[ -f "$1/${d}/index.json" ]] || continue
+        for m in ${IRWM_STAGE_CMHT_MODALITIES:-rgb thermal}; do echo "${d}/${m}"; done
+    done
+}
+
+# _irwm_src <name>: where a dataset is copied from ($IRWM_DATA_ROOT/<name>; the cache for cmht-frames).
+_irwm_src() {
+    if [[ "$1" == cmht-frames ]]; then
+        echo "${IRWM_CACHE_ROOT:?IRWM_CACHE_ROOT is not set (source slurm/env.sh first)}/cmht/frames"
+    else
+        echo "${IRWM_DATA_ROOT:?IRWM_DATA_ROOT is not set (source slurm/env.sh first)}/$1"
+    fi
+}
+
 # _irwm_stage_one <name> <src> <dst>: copy one dataset; prints the expected file count on stdout.
 _irwm_stage_one() {
     local name="$1" src="$2" dst="$3" d subdirs=()
@@ -97,8 +124,21 @@ _irwm_stage_one() {
             wc -l < "${list}"
             rm -f "${list}"
             ;;
+        cmht-frames)
+            local parts n_idx=0 n_png=0
+            parts="$(_irwm_cmht_parts "${src}")" || return 1
+            [[ -n "${parts}" ]] || { echo "[stage] no extracted CMHT drive under ${src}" >&2; return 1; }
+            mapfile -t subdirs <<< "${parts}"
+            for d in $(printf '%s\n' "${subdirs[@]}" | cut -d/ -f1 | sort -u); do
+                mkdir -p "${dst}/${d}" && cp -p "${src}/${d}/index.json" "${dst}/${d}/" >&2 || return 1
+                n_idx=$(( n_idx + 1 ))
+            done
+            _irwm_copy_parallel "${src}" "${dst}" -- "${subdirs[@]}" >&2 || return 1
+            for d in "${subdirs[@]}"; do n_png=$(( n_png + $(find "${src}/${d}" -type f | wc -l) )); done
+            echo $(( n_idx + n_png ))
+            ;;
         *)
-            echo "[stage] unknown dataset '${name}'; known: teledyne_flir_adas_v2 aligned/align kaist-cvpr15 kaist-paired" >&2
+            echo "[stage] unknown dataset '${name}'; known: teledyne_flir_adas_v2 aligned/align kaist-cvpr15 kaist-paired cmht-frames" >&2
             return 1
             ;;
     esac
@@ -109,6 +149,7 @@ _irwm_need_kb() {  # _irwm_need_kb <name> <src>: KB that will be copied
         aligned/align) du -sck "$2"/*.txt "$2/JPEGImages" "$2/Annotations" | tail -1 | cut -f1 ;;
         kaist-cvpr15) echo $(( $(_irwm_kaist_files images jpg | wc -l) * 250 )) ;;  # <= 250 KB per frame (37 GB / 190k)
         kaist-paired) echo $(( $(_irwm_kaist_files annotations txt "${IRWM_STAGE_KAIST_ANN_LIST:-}" | wc -l) * 4 )) ;;
+        cmht-frames) (cd "$2" && du -sck $(_irwm_cmht_parts "$2") */index.json | tail -1 | cut -f1) ;;
         *) du -sk "$2" | cut -f1 ;;
     esac
 }
@@ -120,7 +161,8 @@ _irwm_stage() {
     local name src dst need_kb free_kb t0 dt n_exp n_dst
 
     for name in ${datasets}; do
-        src="${src_root}/${name}" dst="${scratch}/irwm_data/${name}"
+        src="$(_irwm_src "${name}")" || return 1
+        dst="${scratch}/irwm_data/${name}"
         [[ -d "${src}" ]] || { echo "[stage] ${src} does not exist" >&2; return 1; }
 
         need_kb="$(_irwm_need_kb "${name}" "${src}")"
@@ -145,6 +187,10 @@ _irwm_stage() {
 
     export IRWM_DATA_ROOT_SHARED="${src_root}"
     export IRWM_DATA_ROOT="${scratch}/irwm_data"
+    if [[ " ${datasets} " == *" cmht-frames "* ]]; then
+        export IRWM_CMHT_FRAMES_ROOT="${scratch}/irwm_data/cmht-frames"
+        echo "[stage] IRWM_CMHT_FRAMES_ROOT=${IRWM_CMHT_FRAMES_ROOT}"
+    fi
     echo "[stage] IRWM_DATA_ROOT=${IRWM_DATA_ROOT} (staged: ${datasets})"
 }
 

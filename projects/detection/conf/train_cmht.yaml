@@ -1,0 +1,92 @@
+# Train one CMHT detector (2026-12-07, user): cmht_dinopca_rgb (Logitech Brio RGB camera) or
+# cmht_dinopca_ir (FLIR A65 thermal camera), picked by `cmht=<name>` (conf/cmht/<name>.yaml).
+# Goal: repeat the KAIST experiments on CMHT (an RGB and an IR head, then the world-model check).
+# Each head is its own SLURM job; submit both with slurm/train_cmht.sh:
+#   bash slurm/train_cmht.sh ctcomp3            # 2 jobs in parallel
+#   bash slurm/train_cmht.sh ctcomp3 --smoke    # 2 short pipeline checks
+# Data (irwm.data.cmht, split set cmht_v1): the head's own camera's 2D boxes (projected from the 3D
+#   LiDAR labels), time-window splits per drive (15 s trims, 70/10/20 with 30 s gaps; night_rain_2 train only).
+#   Only labelled frames are used. Negatives: every epoch trains on all frames with a box plus
+#   round(data.empty_ratio x positives) frames with no box, drawn afresh each epoch (KAIST's sampler).
+# Label space (user, 2026-12-07): car = 0 (Car), van = 1 (Van), truck = 2 (Truck), to study how the head
+#   separates the three vehicle classes. LongVehicle / Bus / Pedestrian / BicycleRider / BabyCart are
+#   ignore regions (crowd in scoring, not loss targets; train frames with only those are dropped);
+#   FireHydrant is background. Val holds all three classes (rgb: car 223, van 171, truck 266 boxes;
+#   thermal: car 170, van 136, truck 252); test has almost no trucks (rgb 17, thermal 0).
+# Recipe (user, 2026-12-07): the 2026-11-27 KAIST "baseline" (= F18's detrex DINO-ViTDet on frozen
+#   DINOv2-Reg + PCA): flip only, wd 1e-4, the full F7 head (6+6 layers, 900 queries, no dropout),
+#   20 epochs, AdamW lr 1e-4 for epochs 0-14, x0.1 for epochs 15-19; validation every 2 epochs.
+# Every validation scores two sets and logs, for each, AP (mAP@[.5:.95] over car/van/truck), AP50 and
+#   AP_/AP50_<class> (the per-class view of the car / van / truck behaviour):
+#     val/*         the val windows, every labelled frame (cmht.val_stride = 1)
+#     train_eval/*  a fixed train subset, every `cmht.train_eval_stride`-th labelled frame per drive, no flip
+#   Each set is also split by frame, as in KAIST:
+#     <set>_nonempty/*  frames with >= 1 car/van/truck box: AP, AP50, AP_/AP50_<class>, n_images
+#     <set>_empty/*     frames with no box at all: FPPI@t and frac_fp@t, overall and _<class>
+#   The best val/AP checkpoint is kept (+ last.ckpt) and exported as the frozen head.
+# Frames are read from $IRWM_CMHT_FRAMES_ROOT (a node-local copy staged by slurm/stage_data.sh) or else
+#   $IRWM_CACHE_ROOT/cmht/frames (run projects/data_stats/extract_cmht.py first).
+defaults:
+  - irwm_base
+  - _self_
+  - cmht: ???              # cmht_dinopca_<rgb|ir>; it overrides the values below
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: detection
+dataset: cmht
+modality: ???              # set by the head file: rgb | thermal
+name: ???                  # = frozen export name
+msda: cuda                 # detrex deformable attention: cuda (compiled op, cluster) | auto | pytorch
+
+cmht:
+  val_stride: 1            # val: every labelled frame of the val windows (rgb 835, thermal 820 frames)
+  fp_thresholds: [0.3, 0.5]  # score thresholds of the empty-frame metrics (FPPI@t, frac_fp@t)
+  train_eval_stride: 10    # train-set metrics: 1 in 10 labelled frames per drive (~1 s at 10 Hz) = ~490 frames; null = off
+  drives: null             # null = all four drives; a list restricts every split (e.g. [dusk_clear_0])
+
+data:
+  batch_size: 16
+  num_workers: ${cluster.num_workers}
+  flip_p: 0.5
+  empty_ratio: 0.25        # empty frames per epoch / positive frames; 0 = drop them, all = keep every one
+  augment:                 # train frames only (irwm.data.augment); off in the baseline recipe
+    enabled: false
+    scale_range: [0.8, 1.5]
+    min_visible: 0.25
+    rgb: {brightness: 0.3, contrast: 0.3, saturation: 0.3, hue: 0.02}
+    thermal: {brightness: 0.2, contrast: 0.3, gamma: [0.7, 1.4]}
+
+optim:                     # F8 AdamW (detrex common/optim.py)
+  lr: 1.0e-4
+  betas: [0.9, 0.999]
+  weight_decay: 1.0e-4
+  backbone_lr_factor: 1.0  # F8 E1
+  lr_drop_epoch: 15        # x0.1 from epoch 15: 15 epochs high lr, 5 low (KAIST baseline)
+
+trainer:
+  max_epochs: 20
+  precision: 16-mixed
+  accumulate_grad_batches: 1
+  gradient_clip_val: 0.1
+  check_val_every_n_epoch: 2   # validations after epochs 2, 4, ..., 20
+  log_every_n_steps: 50
+
+encoder:
+  policy: native           # thermal 640x512 is already 5:4; rgb 1280x720 -> centre 900x720 crop; both -> 448x560
+  attention: sdpa          # the encoder of det_rgb / det_ir (TechStack §3.2)
+
+detector:
+  num_classes: 3           # irwm.data.cmht.CMHT_NUM_CLASSES: car, van, truck
+
+export:                    # after a COMPLETE (non-smoke) fit, rank 0 exports best-eNNN.ckpt as the frozen head
+  enabled: true            # $IRWM_CKPT_ROOT/detection/frozen/<name>/
+  overwrite: false
+
+smoke:                     # fast pipeline check (never exports): train and validate on the first n_frames
+  enabled: false           # non-empty train frames, constant lr, no flip
+  n_frames: 32
+  max_steps: 60
+  eval_every: 30

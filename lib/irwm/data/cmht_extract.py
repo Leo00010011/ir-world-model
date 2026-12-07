@@ -180,8 +180,10 @@ def split_stats(root: Path, split_set: dict | None = None) -> dict:
                 recs = [r for r in sp.records if d in ("all", r.drive)]
                 c = Counter(int(x) for r in recs for x in r.labels)
                 stats[f"{m}/{s}/{d}"] = {
-                    "frames": len(recs), "negatives": sum(1 for r in recs if not len(r.boxes)),
+                    "frames": len(recs),
+                    "negatives": sum(1 for r in recs if not len(r.boxes) and not len(r.ignore_boxes)),
                     "boxes": sum(c.values()), **{n: c[k] for k, n in enumerate(CMHT_CLASS_NAMES)},
+                    "ignore": sum(len(r.ignore_boxes) for r in recs),
                     **({"degenerate": sp.n_degenerate, "dropped": sp.n_dropped} if d == "all" else {}),
                 }
     return stats
@@ -189,7 +191,7 @@ def split_stats(root: Path, split_set: dict | None = None) -> dict:
 
 def render_stats(stats: dict) -> str:
     """A markdown table of ``split_stats``."""
-    cols = ["frames", "negatives", "boxes", *CMHT_CLASS_NAMES]
+    cols = ["frames", "negatives", "boxes", *CMHT_CLASS_NAMES, "ignore"]
     lines = ["| modality / split / drive | " + " | ".join(cols) + " |", "|---|" + "---:|" * len(cols)]
     for k, v in stats.items():
         lines.append(f"| {k} | " + " | ".join(str(v[c]) for c in cols) + " |")

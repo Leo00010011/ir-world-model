@@ -1,0 +1,13 @@
+# @package _global_
+# CMHT, Logitech Brio RGB camera: frozen DINOv2-Reg + Cityscapes PCA (1152-d), = the det_rgb/det_ir encoder.
+# KAIST baseline recipe (train_cmht.yaml), car / van / truck.
+modality: rgb
+name: cmht_dinopca_rgb
+encoder:
+  kind: dinopca
+  policy: native           # centre 900x720 of 1280x720 -> 448x560, 32x40 tokens
+detector:
+  in_channels: 1152
+  in_proj: null
+wandb:
+  tags: [cmht, cmht_dinopca_rgb, dinopca, rgb, baseline]

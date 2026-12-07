@@ -419,10 +419,11 @@ class CmhtDetectionDataModule(KaistDetectionDataModule):
     Same loaders, negative sampling (``empty_ratio`` / ``EmptyMixSampler``), ``augment``, ``val_stride``,
     ``train_eval_stride`` and smoke-mode arguments as ``KaistDetectionDataModule``, on the CMHT time-window
     splits of ``modality``'s own camera labels. A labelled frame with no box is a negative; unlabelled
-    frames are never used. CMHT has no ignore regions and no occlusion levels, so there are no GT
-    variants. ``drives`` restricts every split to some drives; ``split_set`` replaces the committed split
-    document (``irwm.data.cmht.load_split_set``), e.g. in tests. GT categories are
-    ``{1: car, 2: truck, 3: bus, 4: pedestrian}``, no crowd.
+    frames are never used. CMHT has no occlusion levels, so there are no GT variants. ``drives`` restricts
+    every split to some drives; ``split_set`` replaces the committed split document
+    (``irwm.data.cmht.load_split_set``), e.g. in tests. GT categories are ``{1: car, 2: van, 3: truck}``;
+    LongVehicle / Bus / Pedestrian / BicycleRider / BabyCart boxes are ignore regions (crowd), and train
+    frames whose only boxes are ignore regions are dropped, as in KAIST.
     """
 
     def __init__(self, *, root=None, drives: Sequence[str] | None = None, split_set: dict | None = None,
