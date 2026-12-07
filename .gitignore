@@ -36,6 +36,8 @@ Thumbs.db
 *.json
 # committed clip sets (F3): small reference indices, not data
 !lib/irwm/data/clip_sets/*.json
+# committed CMHT split windows (2026-12-07)
+!lib/irwm/data/cmht_splits/*.json
 /feature_extraction/
 outputs/*
 checkpoints/*

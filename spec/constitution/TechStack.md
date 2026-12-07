@@ -148,6 +148,14 @@ align/
 └── AnnotatedImages/                         # boxes drawn on the images; not used
 ```
 
+**CMHT Autonomous Dataset** (*2026-12-07*; Zhang et al., Data in Brief 2025; Voxel51 MCAP repackaging), raw under `$IRWM_DATA_ROOT/cmht-autonomous-driving/data/<drive>.mcap` (read-only, 58 GB, 4 drives: `dusk_clear_0`, `night_rain_{0,1,2}`). Thermal FLIR A65 640×512 `mono8` and RGB Logitech Brio 1280×720 `bgr8`, both ≈ 10 Hz (LiDAR-triggered), with 2D boxes projected from the 3D LiDAR labels (`/Labels_2D_ir`, `/Labels_2D_front`). Frames are extracted once (`projects/data_stats/extract_cmht.py`) to the cache, lossless:
+```
+$IRWM_CACHE_ROOT/cmht/frames/<drive>/
+├── index.json                      # every frame's log time, empty-image log times, every 2D label
+└── {rgb,thermal}/<frame:06d>.png   # every non-empty image, labelled or not (≈ 12 GB in total)
+```
+Label space car / truck / bus / pedestrian (car = Car+Van+LongVehicle, pedestrian = Pedestrian+BicycleRider+BabyCart, FireHydrant dropped). Splits are time windows per drive (15 s trims, 70/10/20 with 30 s gaps; `night_rain_2` train only), committed in `lib/irwm/data/cmht_splits/cmht_v1.json`. Details in `irwm.data.cmht`.
+
 ### 4.2 Feature cache (HDF5)
 Location: `$IRWM_CACHE_ROOT/features/<encoder_tag>/<modality>/<split>.h5`, where `encoder_tag = dinov2_vitb14reg_448x896_l3-6-9-12_pca1152` (`irwm.features.encoder.encoder_tag(policy)`: `…_448x896crop_…` for `crop`, `…_448x560_…` for `native`).
 
@@ -254,6 +262,9 @@ Updated by every feature when it is marked done. Status: ☐ planned · ◐ in p
 | Aligned training: `train_aligned.py` (20 ep, drop at 14, val every epoch, smoke mode, auto-export), `conf/aligned/*`, `export.py`; launcher `slurm/train_aligned.sh` (one job per head, `MAE_GRES`, `--dry-run`); `submit.sh` `IRWM_SUBMIT_DRY_RUN` | `projects/detection/`, `slurm/` | F18 | ◐ (local chain ✓; cluster runs pending) |
 | Aligned evaluation: `predict_heads`/`HeadGroup` (encode once per encoder kind), R12 dataset checks, `evaluate_aligned`/`merge_aligned`, Table B renderer; `eval_aligned.py` (`mode=run|merge`), `slurm/eval_aligned.sh` | `lib/irwm/detection/inference.py`, `lib/irwm/eval/aligned_{eval,table}.py`, `projects/detection/` | F19 | ◐ (local chain ✓; cluster run pending) |
 | Phase 2b integration tests (head names, encoder↔head, GT round trip AP = 1 for both policies, train→export→eval chain on GPU) | `tests/test_aligned_integration.py` | F16–F19 | ✓ |
+| CMHT readers: `CmhtSplit`/`CmhtRecord`/`CmhtImageDataset` (4-class label space, time-window splits, `to_coco_gt`, `train_eval_ids`, `load_index`/`frame_times`); committed split set `cmht_v1` | `lib/irwm/data/cmht.py`, `lib/irwm/data/cmht_splits/` | CMHT | ✓ (ctdesk236, 2026-12-07) |
+| CMHT extraction (MCAP → PNG + `index.json`, resumable, empty images skipped) + entry point; needs `mcap`, `mcap-ros2-support` | `lib/irwm/data/cmht_extract.py`, `projects/data_stats/extract_cmht.py` | CMHT | ✓ (ctdesk236) |
+| `CmhtDetectionDataModule` (KAIST negative sampling, `drives`, `split_set`) | `lib/irwm/data/detection.py` | CMHT | ✓ |
 | COCO evaluator (6-class AP/AP50 with ignore regions, per-horizon, CIs) | `lib/irwm/eval/` | F6 | ☐ |
 | DINO-Foresight adapter + prediction cache | `lib/irwm/worldmodel/` | F10–F11 | ☐ |
 | Pinned artefacts (HF rev `9174a31e`, DINOv2 hub commits, SHA-256 manifests, `$IRWM_CKPT_ROOT/{dino_foresight,torch_hub}` layout) | `lib/irwm/worldmodel/assets.py` | F1 | ✓ (manifests verified on ctcomp3) |

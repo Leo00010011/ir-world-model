@@ -19,6 +19,9 @@ Frame selection uses metadata only (``Preprocess.geometry``), so no image is dec
 Aligned FLIR v1 (F18): ``FlirDetectionDataset`` also takes an ``irwm.data.aligned.AlignedSplit``
 (duck-typed; its pixels come from ``split.image_dataset()``), and ``AlignedDetectionDataModule``
 loads aligned train / aligned val (person + car, no ignore regions). FLIR v2 behaviour is unchanged.
+
+CMHT (2026-12-07): ``CmhtDetectionDataModule`` loads the CMHT time-window splits (``irwm.data.cmht``) with
+the KAIST module's negative sampling.
 """
 
 from __future__ import annotations
@@ -408,3 +411,70 @@ class KaistDetectionDataModule(FlirDetectionDataModule):
         if self.train_eval_set is None:
             return val
         return [val, self._loader(self.train_eval_set, train=False)]
+
+
+class CmhtDetectionDataModule(KaistDetectionDataModule):
+    """CMHT (``irwm.data.cmht``): train (flip, negatives drawn per epoch), val, optional fixed train subset.
+
+    Same loaders, negative sampling (``empty_ratio`` / ``EmptyMixSampler``), ``augment``, ``val_stride``,
+    ``train_eval_stride`` and smoke-mode arguments as ``KaistDetectionDataModule``, on the CMHT time-window
+    splits of ``modality``'s own camera labels. A labelled frame with no box is a negative; unlabelled
+    frames are never used. CMHT has no ignore regions and no occlusion levels, so there are no GT
+    variants. ``drives`` restricts every split to some drives; ``split_set`` replaces the committed split
+    document (``irwm.data.cmht.load_split_set``), e.g. in tests. GT categories are
+    ``{1: car, 2: truck, 3: bus, 4: pedestrian}``, no crowd.
+    """
+
+    def __init__(self, *, root=None, drives: Sequence[str] | None = None, split_set: dict | None = None,
+                 val_stride: int = 1,
+                 train_eval_stride: int | None = None, empty_ratio: EmptyRatio = 0.25, seed: int = 0,
+                 augment: Callable | None = None, **kwargs) -> None:
+        from irwm.data.cmht import DRIVES
+
+        super().__init__(root=root, val_stride=val_stride, train_eval_stride=train_eval_stride,
+                         occlusion_variants={}, empty_ratio=empty_ratio, seed=seed, augment=augment, **kwargs)
+        self.drives = tuple(DRIVES if drives is None else drives)
+        self.split_set = split_set
+        unknown = set(self.drives) - set(DRIVES)
+        if unknown:
+            raise ValueError(f"unknown CMHT drives {sorted(unknown)}; expected a subset of {DRIVES}")
+
+    @property
+    def class_names(self) -> tuple[str, ...]:
+        from irwm.data.cmht import CMHT_CLASS_NAMES
+
+        return CMHT_CLASS_NAMES
+
+    @property
+    def label_to_category_id(self) -> dict[int, int]:
+        from irwm.data.cmht import CMHT_LABEL_TO_CATEGORY_ID
+
+        return dict(CMHT_LABEL_TO_CATEGORY_ID)
+
+    def setup(self, stage: str | None = None) -> None:
+        if self.train_set is not None:
+            return
+        from irwm.data.cmht import CmhtSplit, train_eval_ids
+
+        load = dict(root=self.root, drives=self.drives, split_set=self.split_set)
+        train_split = CmhtSplit.load(self.modality, "train", **load)
+        if self.val_split == "train":
+            val_split, val_ids = train_split, self.val_image_ids
+        else:
+            val_split = CmhtSplit.load(self.modality, "val", **load)
+            val_ids = self.val_image_ids if self.val_image_ids is not None else train_eval_ids(val_split, self.val_stride)
+        self._setup_train(train_split)
+        self.val_set = FlirDetectionDataset(val_split, policy=self.policy, flip_p=0.0,
+                                            filter_empty=False, image_ids=val_ids)
+        self.val_gt, self.val_variants = self._gts(val_split.subset(self.val_set._image_ids()))
+        self.val_subsets, self.val_negatives = self._frame_subsets(self.val_set, val_split)
+        if self.train_eval_stride is not None:
+            ids = train_eval_ids(train_split, self.train_eval_stride)
+            if self.train_image_ids is not None:  # smoke mode: score only frames that are trained on
+                wanted = set(self.train_image_ids)
+                ids = [i for i in ids if i in wanted] or sorted(wanted)
+            self.train_eval_set = FlirDetectionDataset(train_split, policy=self.policy, flip_p=0.0,
+                                                       filter_empty=False, image_ids=ids)
+            self.train_eval_gt, self.train_eval_variants = self._gts(
+                train_split.subset(self.train_eval_set._image_ids()))
+            self.train_eval_subsets, self.train_eval_negatives = self._frame_subsets(self.train_eval_set, train_split)

@@ -1,0 +1,16 @@
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: data_stats
+
+raw_root: ${oc.env:IRWM_DATA_ROOT}/cmht-autonomous-driving/data   # <drive>.mcap, read-only
+frames_root: ${oc.env:IRWM_CACHE_ROOT}/cmht/frames                # PNGs + index.json per drive
+drives: [dusk_clear_0, night_rain_0, night_rain_1, night_rain_2]
+workers: 8                # PNG-encoding threads per drive
+compress_level: 6         # PNG zlib level (lossless at any level)
+install: false            # writes lib/irwm/data/cmht_splits/cmht_v1.json; refuses to overwrite a different file
