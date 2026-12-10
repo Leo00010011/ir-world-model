@@ -16,6 +16,8 @@ Status legend: ☐ todo · ◐ in progress · ✓ DONE · ⛔ blocked · ⏸ def
 
 > **2026-11-13 aligned FLIR v1 + backbone ablation (user):** new **Phase 2b (F16–F19)**. Detectors are trained and tested on aligned FLIR v1 (person + car), on three frozen backbones (DINOv2+PCA, DINOv2 3072-d, MAE ViT-B/16) × two modalities = **6 heads, each in its own SLURM job** so they run in parallel and get scheduled sooner. Aligned heads are never scored on FLIR v2, and v2 heads never on aligned (different annotation conventions, R12). The Phase 4 draft range moves from "F16+" to "F20+" (no Phase 4 feature had been started). See Mission → Change log.
 
+> **2026-12-10 KAIST track recorded (retroactive):** between 2026-11-25 and 2026-12-10, H1 and H2 were tested on **KAIST-Paired** outside the spec workflow (no spec folders). That work is recorded here as **Phase 3K (K1–K7)**. K-numbers keep the F-numbering untouched. The first world-model result exists (K4): **H2 holds in its paired form, not its strict form** (Mission → H2 → Status). It gave rise to **H5** and **H6**, which K6 and K7 test. CMHT and DSERT-RoLL readers and training code exist (TechStack Component Registry), but they have no roadmap feature yet. F18 and F19 had in fact run on 2026-11-16 and are now marked done. **Next on the critical path:** K6 (CIs in the committed analysis) → K7 (decoupling on KAIST) → a second paired dataset for H2 (DSERT-RoLL). The FLIR v2 path F9–F13 stays as planned and is no longer the only route to H2.
+
 ---
 
 ## Phase 0: Foundations and gates
@@ -240,7 +242,9 @@ Add two frozen encoders behind the F4 encoder interface (`encode(...) → [B, H'
 **Done when:** both encoders pass shape, determinism and frozen-weight tests, their weights are pinned by SHA-256 like `irwm.worldmodel.assets`, and throughput is recorded.
 **Depends on:** F4 ✓.
 
-### F18 · Aligned detector training (3 backbones × 2 modalities) ◐ code ready, cluster runs pending
+### F18 · Aligned detector training (3 backbones × 2 modalities) ✓ DONE (2026-11-16)
+**Ran:** SLURM 5531172–5531177, git `e66d526`, 20 epochs each. Results in `notebooks/phase2b_aligned_flir/aligned_backbone_results.ipynb`. A Hydra run-dir collision overwrote the run-dir files of `aligned_dinopca_ir`, so its metrics are read from its own W&B log. The frozen exports are unaffected.
+
 Train the F7 head with the F8 recipe (`DetectorModule`, `FlirDetectionDataModule`, same augmentation and schedule unless the spec changes them for the smaller dataset) on aligned train, selecting the best aligned-val AP over person + car. **Six heads:** `{dinopca, dino3072, mae}` × `{rgb, ir}`. **Each head runs in its own SLURM job** (one `experiment=` config per head, submitted together), so the six train in parallel and each small request is scheduled faster. No job may assume another has finished. Each job records its GPU (any GPU at least as fast as an L4).
 - The DINO+PCA heads use exactly the encoder of the frozen `det_rgb`/`det_ir` heads (`native`, `sdpa`, 1152-d), so the aligned and v2 results share one feature space.
 - **Schedule (user, 2026-11-13):** **20 epochs, lr 1e-4 for epochs 0–13, then ×0.1 for epochs 14–19.** Both F8 heads peaked around epoch 14 (RGB then overfit, IR plateaued). Validation runs every epoch, keeping the best aligned-val AP.
@@ -250,7 +254,9 @@ Train the F7 head with the F8 recipe (`DetectorModule`, `FlirDetectionDataModule
 **Done when:** six frozen heads exist, each with its val AP/AP50 (person + car, per class), GPU and GPU-hours in W&B and in the results note.
 **Depends on:** F7 ✓, F8 ✓, F16, F17.
 
-### F19 · Aligned evaluation: paired H1 and backbone table ◐ code ready, cluster run pending
+### F19 · Aligned evaluation: paired H1 and backbone table ✓ DONE (2026-11-16)
+**Ran:** SLURM 5532481 (test) / 5532482 (val), git `11ccb4d`, L4. **In-domain test AP50 (person + car), RGB / thermal:** DINOv2+PCA 0.703 / 0.802, DINOv2 3072 → Linear 0.714 / 0.811, MAE ViT-B fine-tuned 0.675 / 0.783. Paired H1 holds on all three backbones. The learned projection gains only ≈ 1 point over the Cityscapes PCA on either modality (R7 is small for detection). Frozen DINOv2 beats fine-tuned MAE. In TIDE, most of RGB's extra error is localisation (Loc 8.6 vs 5.0), which fits the open R12 question of whether the shared boxes were drawn on the thermal frame. No bootstrap CIs (F6 not built).
+
 Score every F18 head on **both modalities** of the aligned test set (`align_validation`). Since the frames and boxes are identical, every head gets a fair 2×2 (in-domain and cross-modal). This reuses `irwm.detection.inference` (F15) and saves detections the same way.
 - **Result Table B:** AP/AP50 (person + car, per class) by backbone × train modality × test modality, plus the transfer ratios. It answers (i) whether IR beats RGB on paired frames (paired H1), (ii) what the fixed Cityscapes PCA costs each modality against a learned projection to the same 1152 dimensions (dinopca vs dino3072, R7), and (iii) whether DINOv2 beats MAE.
 - No cross-dataset cells (R12). Bootstrap CIs come from F6 if it exists by then; otherwise the numbers are preliminary, as in F15.
@@ -262,7 +268,8 @@ Score every F18 head on **both modalities** of the aligned test set (`align_vali
 
 ## Phase 3: Zero-shot world model (H2, H3)
 
-### F10 · DINO-Foresight adapter ☐
+### F10 · DINO-Foresight adapter ◐ one step built for KAIST (K4)
+*2026-12-10:* `irwm.worldmodel.foresight.predict_next` (one step, equal to `reference.one_step`, positional tables interpolated to 32×40) and the KAIST rollout job (K5, autoregressive 2–3 steps) cover part of this feature. Still to do: the general `rollout(context, n_steps)` API with its `sample_unroll` equivalence test, and the FLIR sanity check.
 `irwm.worldmodel`: load the checkpoint, and `rollout(context_feats, n_steps)` → `[n_steps, H', W', 1152]`, autoregressive exactly as in the reference code (the prediction overwrites the masked last slot, then the window shifts, all in PCA space) and deterministic. Collect each step's prediction directly rather than slicing the `sample_unroll` window, whose last slot is a duplicate. Equivalence test: equal to `sample_unroll` in fp32 (F1: |Δ| = 0). Inference in fp16 autocast. As a **sanity check**, run it on a handful of FLIR RGB clips: error should be lowest at step 1, grow with the horizon, and beat copy-last.
 **Depends on:** F1 (gate passed), F4 (F5 if it has been built by then).
 
@@ -290,6 +297,50 @@ Separate forecasting error from representation error. Candidate analyses, to be 
 
 Each is compared across RGB and IR. Produces the figures and tables for the first thesis claim.
 **Depends on:** F12.
+
+---
+
+## Phase 3K: KAIST track (H1 per time of day, H2, H5, H6). Recorded 2026-12-10
+
+KAIST-Paired pairs the cameras (same frames, ids and motion, with boxes per camera), so it gives H2 the paired comparison FLIR v2 cannot (R10). K1–K5 were built without spec folders; their evidence lives in the code docstrings, tests and `notebooks/kaist/`. K6 and K7 are new and go through `/create_specs`.
+
+### K1 · KAIST-Paired readers and splits ✓ DONE (2026-11-27)
+`irwm.data.kaist` (`KaistSplit`, person + cyclist with ignore regions, `merge_cyclist`, occlusion GT, `train_eval_ids`). Whole sets per split: train set00/01/03/04, val set02/05, test set06–11 (`test-all-20`). Staged with `IRWM_STAGE_DATASETS="kaist-cvpr15 kaist-paired"`. Tests: `tests/test_kaist.py`.
+
+### K2 · KAIST detector heads ✓ DONE (2026-11-30)
+`train_kaist.py`, frozen DINOv2-Reg + PCA (`native`, 1152-d), one head per camera, 20 epochs, lr ×0.1 from epoch 15, empty frames sampled at 0.25 × positives. The **augreg** heads `kaist_dinopca_aug_{rgb,ir}` (scale + photometric augmentation, wd 0.05, dropout 0.1, 3 encoder layers, 300 queries, from scratch) are the reference heads: best val AP 0.242 / 0.238, which cut the train − val gap on person from ≈ 0.43 to ≈ 0.24 (`kaist_train_curves.ipynb`). **Test (oracle), person AP, own camera:** RGB 0.376 day / 0.263 night, IR 0.368 day / 0.414 night. IR's lead comes from night and from fewer background false positives (TIDE Bkg 4.9 vs 7.5) (`kaist_test_ap.ipynb`). The variants `augpt` (initialised from FLIR v2 heads) and `aug100` / `augpt100` (100 epochs) have configs; they are not the reference.
+
+### K3 · World-model clip set (condition D) ✓ DONE (2026-12-02)
+`irwm.data.kaist_clips`, committed set `kaist_test_D_s4_c4f1`: 1,400 non-overlapping clips over the 16 test videos (911 day, 489 night). Each clip is 4 context frames + 1 target at stride 4 (5 Hz, 0.2 s), and the target is labelled with ≥ 1 box in both cameras (ignore classes count when picking targets, so 171 targets have no person box, only ignore regions or cyclists).
+
+### K4 · One-step world-model evaluation on KAIST ✓ DONE (2026-12-02)
+`projects/detection/wm_kaist.py` + `slurm/wm_kaist.sh`: per camera, each clip's 5 frames are encoded once. The same window gives **real** (oracle), **pred** (`dinof_highres`, zero-shot, 32×40) and **copy-last**; L1 maps and detections are saved (TechStack §4.4). Run: job 5541135, git `3d8e09b`, V100S, 570 s. Analysis: `notebooks/kaist/kaist_wm_results.ipynb` (AP, L1, L1 maps, per-frame L1 vs AP, TIDE), `kaist_l1_daynight.ipynb`, `kaist_l1_outliers.ipynb`.
+**Results (person AP, RGB / IR):** real 0.348 / 0.386; pred 0.251 / 0.252; copy-last 0.065 / 0.063. The forecast removes 23.6 % / 17.1 % of copy-last's L1. On high-motion clips (turns, bumps; 71 clips) the fraction of AP kept falls to 24 % / 17 %; on a stopped car (46 clips) it is 96 % / 96 %. **Verdict:** Mission → H2 → Status (paired form holds; strict form not observed).
+
+### K5 · Multi-step rollouts on KAIST ◐ code and tests ready, results not analysed
+`projects/detection/wm_kaist_rollout.py` + `slurm/wm_kaist_rollout.sh` (2026-12-03): horizons 2 and 3 (0.4 s, 0.6 s), autoregressive in PCA space. The target stays the labelled frame and the context starts earlier, so every horizon is scored on the same frames and GT (1,389 clips; the 11 whose context would start before frame 0 are skipped). Tests: `tests/test_wm_kaist_rollout.py`. Its outputs are not in `outputs/` yet.
+**Done when:** AP, L1 and the paired contrasts of K6 are reported for h = 1, 2, 3 on the common 1,389 clips, per camera and time of day.
+
+### K6 · Statistics for the KAIST results ☐
+Turn the 2026-12-10 checks into committed analysis, so every KAIST claim carries an interval (Mission → Statistics rules):
+- **Video-level bootstrap** (resample the 16 videos; day and night separately) of: the IR − RGB gap on real and on pred, the difference in differences, the fraction of AP kept and the fraction of the gap above copy-last recovered, for AP and AP50. A preliminary run (2,000 resamples, sort detections once and reweight by how often each video is drawn; script not committed) gave the numbers in Mission → H2 → Status, and they reproduce the notebook's AP exactly.
+- **Per-video table** of the AP lost per camera, and the sign test (IR loses more AP50 in 13 / 16 videos).
+- **L1 normalised per camera** (relative gain over copy-last) in place of raw L1 wherever cameras are compared; fix the notebook paragraph that reads raw L1 across cameras.
+- **Seed check:** retrain `kaist_dinopca_aug_{rgb,ir}` with a second seed and recompute the real-feature gap and the difference in differences. The design is paired, so this mainly tests whether the oracle IR–RGB gap is stable.
+
+**Done when:** the bootstrap is a function in `irwm.eval` with a test, the results notebook shows the CI table, and the seed replicate is reported.
+**Depends on:** K4 (K5 for the multi-step rows).
+
+### K7 · Decoupling on KAIST: forecasting vs representation error (H3, H5, H6) ☐
+Decide whether IR's extra loss is a modality-dependent forecasting error (H5) or a representation error. Candidate analyses, to be fixed in the spec:
+- **Short horizon:** a clip set at stride 1 (0.05 s, outside the training range: report it as such), same targets, plus the h = 1–3 curve from K5. If the extra IR loss persists as the horizon goes to 0, it is representation error; if it vanishes, it is forecasting error.
+- **Motion transport:** cos / L1 of pred to copy-last vs pred to real, per camera, normalised. Also the offset between predicted boxes and matched oracle boxes, against ego-motion: do IR forecasts lag behind the motion?
+- **Tightness:** AP at each IoU threshold, and TIDE Loc on pred minus oracle, per camera. On the 1-step run IR's deficit is larger at strict IoU.
+- **H6 margin:** AP lost per frame against the oracle detections' scores and IoU, per camera and time of day.
+- **Feature statistics** from F13 (high-frequency energy, per-channel moments, distance to the real-feature manifold), computed on KAIST.
+
+**Done when:** each analysis reports IR vs RGB with K6's bootstrap, and H5 / H6 each get a verdict in Mission.
+**Depends on:** K4, K5, K6.
 
 ---
 
@@ -330,4 +381,7 @@ Generalisation check: apply the best technique to RGB and, if feasible, to anoth
 | R11 | **Slow tests and startup on the cluster (F4). Cause: BeeGFS. Mitigation ready.** Read-only `data` tests take minutes on ctcomp3: FLIR readers 174 s vs 9 s on ctdesk236 (same code and data), encoder equivalence 92 s. **Staging test** (job 5525147, hpc-node8, 8 CPUs, commit `3a0916d`, `slurm/stage_data_test.sbatch`): the readers' `FlirSplit.load` (6 × `coco.json`, ≈ 260 MB) took **176 s from BeeGFS vs 5.7 s from node-local `$LOCAL_SCRATCH`** (whole run 201 s → 29 s), so the shared filesystem is the cause, not the CPU count. Copying all of FLIR (12 GB, 46 450 files, 6 parallel `tar` streams) to scratch takes **276 s (44 MB/s)**. That is longer than the slow load, so staging does not pay off for a one-off metadata read. It does pay off for anything that reads images every epoch (F8: full read from BeeGFS at that rate is ≥ 4.6 min per pass, and probably much slower with random access). Separate cost: a cold `import torch` from the BeeGFS `.venv` takes **40 s**, and about 20 s of the 29 s scratch run is still imports. That cost is per process and stays even with staged data. **Use:** `source slurm/stage_data.sh` after `slurm/env.sh` at job start. It copies to `$LOCAL_SCRATCH/irwm_data/` (wiped when the job ends), checks the file count and sets `IRWM_DATA_ROOT`. Each requeue pays the copy again. **F8 (2026-10-28): every F8 job stages by default** (`IRWM_STAGE_DATA=1`, user decision 2026-10-26). Measured copies of 46,450 files: 317 s and 312 s (overfits, hpc-gpu5 / hpc-gpu1), 218 s (hpc-gpu5) and 57 s (hpc-gpu6) for the full runs, i.e. 1–5 min against a ≈ 14 h run. **Still open:** copying only the annotation JSONs for metadata-only jobs, and moving the `.venv` (or `$IRWM_CKPT_ROOT` weights) to scratch. **Encoder benchmark (F7, jobs 5525665/5525666, hpc-gpu5, 2026-10-25):** staging via `IRWM_STAGE_DATA=1` copied 46,450 files (12.2 GB) in **283 s (42 MB/s)**. Loader-only with 8 workers: RGB 349 → 478 fps, thermal 952 → 1537 fps (BeeGFS → staged, page cache). End to end with the SDPA encoder: ≈ 89 fps on both, encode share ≥ 0.998. **On an L4, 8 workers on BeeGFS already outpace the encoder 4–11×, so staging gives no end-to-end gain**; it pays only for faster GPUs, fewer workers, or the metadata load at job start (276–283 s copy vs ≈ 170 s saved). | F8 |
 | R12 | **Aligned FLIR v1 and FLIR v2 annotate differently** (2026-11-13). Their class sets, labelling conventions and resolutions differ, and v1's single annotation per pair is shared by both modalities. Scoring an aligned head on v2 (or the reverse) would mostly measure the label mismatch, with many spurious false positives. **Rule:** no cross-dataset scoring. Compare across datasets only through each one's own person + car AP, and with caution. Still open: whether the shared v1 boxes were drawn on the thermal frame, which could favour IR on objects visible only in thermal (check in F16). | F16, F19 |
 | R13 | **Backbone ablation is encoder-level only.** MAE and the 3072-d DINO features cannot feed DINO-Foresight, so B qualifies H1/H3 (how much detection power the world model's feature space has) but cannot test H2. MAE uses patch 16 at 512×640 to match the 32×40 grid, so its input resolution differs from DINO's 448×560. MAE is also **fine-tuned with detrex's stock ViTDet** while DINO is frozen behind our stem, so DINO-vs-MAE compares two recipes, not just two pretrainings. | F17, F19 |
-| R9 | Double domain gap: the model was trained on Cityscapes (German cities, daytime RGB). FLIR RGB is already out of domain, so the RGB sanity check matters before any IR conclusion is drawn. | F10 |
+| R9 | Double domain gap: the model was trained on Cityscapes (German cities, daytime RGB). FLIR RGB is already out of domain, so the RGB sanity check matters before any IR conclusion is drawn. **K4 (2026-12-10):** on KAIST RGB the forecast passes the check. It beats copy-last (person AP 0.251 vs 0.065; L1 0.661 vs 0.873) and stays below the oracle (0.348). Night RGB, the furthest from Cityscapes, keeps 78 % of its AP, more than day (70 %). | F10, K4 |
+| R14 | **KAIST has little statistical power for comparisons between cameras** (2026-12-10). The test set is 16 videos (11 day, 5 night), and clips within a video are correlated. The real-feature IR − RGB gap overall is +0.038 person AP with a 95 % CI of [−0.002, +0.088]: the ranking between cameras depends on which videos are drawn (by day, real IR ranges from far below RGB in set06 to above it in set07). The paired difference in differences is tight ([+0.021, +0.052]). **Rule:** claims rest on paired contrasts with video-level CIs; night-only claims (5 videos) are stated as such. A second paired video dataset (DSERT-RoLL) is the remedy. | K6 |
+| R15 | **Raw feature error is not comparable across cameras** (2026-12-10). Thermal features change less between frames (copy-last cosine 0.72 vs 0.65), so raw L1 in PCA space is lower for thermal even where its forecast is relatively worse. Compare relative gain over copy-last, or normalise per camera. | K6, F13 |
+| R16 | **One head checkpoint per camera** (2026-12-10). Every KAIST and FLIR result uses a single training seed per head. The paired design cancels most of this for the difference in differences, but not for the real-feature IR − RGB gap. | K6 |

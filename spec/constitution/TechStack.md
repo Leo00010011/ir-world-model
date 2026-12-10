@@ -113,7 +113,8 @@ These backbones feed detectors only, never the world model. §3.1 stays the worl
 - Temporal protocol: training sampled a random step of 2–4 frames at 17 Hz (0.118–0.235 s); evaluation uses a fixed step of 3 (≈ **0.176 s**) *(F1)*. For FLIR at 30 FPS we use **stride 5 (0.167 s)**, inside the training range *(F1)*. The 30 FPS comes from the FLIR README and cannot be verified, because the test split has no per-frame timestamps *(F3)*. Longer horizons come from an **autoregressive rollout in PCA space**: the prediction overwrites the masked last slot, then the window shifts by one *(F1)*. Short-term = 1 step, mid-term = 3 steps; we evaluate up to 6 steps.
 - Inference precision: **fp16 autocast**, as in the reference `16-mixed` (SmoothL1 changes by 0.01 %). Equivalence tests run in fp32, where the reference is reproduced exactly *(F1)*.
 - Positional embeddings are factorised tables (time, height, width). A token grid other than 32×64 is supported by loading with `high_res_adapt=True`, which bilinearly interpolates the height/width tables *(F1)*.
-- The adapter exposes `rollout(context_feats[4, H', W', 1152], n_steps) -> [n_steps, H', W', 1152]`.
+- The adapter exposes `rollout(context_feats[4, H', W', 1152], n_steps) -> [n_steps, H', W', 1152]` (planned, F10). **Built so far** *(K4, 2026-12-02)*: `irwm.worldmodel.foresight.predict_next`, one step on a `[B, 5, H', W', 1152]` window whose last slot is fully masked, equal to `reference.one_step`. The KAIST rollout job chains it autoregressively.
+- **KAIST temporal protocol** *(K3)*: 20 Hz video, **stride 4 (0.20 s)**, inside the 0.118–0.235 s training range; 4 context frames + 1 target.
 - **Licences:** DINO-Foresight code is MIT and DINOv2 is Apache-2.0. The released weights are MIT (HF model card) *(F1)*. Research use only; do not redistribute weights.
 
 ### 3.4 Canonical label space *(F2)*
@@ -147,6 +148,14 @@ align/
 ├── Annotations/FLIR_<id>_mask.jpg           # not used
 └── AnnotatedImages/                         # boxes drawn on the images; not used
 ```
+
+**KAIST-Paired** (*2026-11-25*, read by K1; images: KAIST multispectral, Hwang et al., CVPR 2015; labels: KAIST-Paired, Zhang et al., ICCV 2019), under `$IRWM_DATA_ROOT`, read-only. 41 videos, 20 Hz, aligned visible + LWIR cameras, 640×512 (5:4, so `native` keeps the whole frame):
+```
+kaist-cvpr15/images/setXX/VYYY/{visible,lwir}/I#####.jpg   # lwir stored as 3 channels, read as L
+kaist-cvpr15/imageSets/{train-all-04,test-all-20}.txt      # "setXX/VYYY/I#####" per line
+kaist-paired/annotations/setXX/VYYY/{visible,lwir}/I#####.txt   # bbGt v3, one file per camera
+```
+Label space person / cyclist (COCO ids 1 / 2; `merge_cyclist=True` gives person only). `people`, `person?` and `unpaired` are ignore regions (crowd GT, F2 rule). Paired test labels exist only on frames ≡ 19 (mod 20). Splits by whole set (`irwm.data.kaist.SPLIT_SETS`): train set00/01/03/04, val set02/05, test set06–11. `image_id = set·10⁷ + video·10⁵ + frame`, identical for both cameras. World-model clip sets live in `lib/irwm/data/clip_sets/kaist_test_*.json` with a `_frames.txt` list that `slurm/stage_data.sh` reads to stage only the frames needed (`IRWM_STAGE_DATASETS="kaist-cvpr15 kaist-paired"`). Details in `irwm.data.kaist` and `irwm.data.kaist_clips`.
 
 **CMHT Autonomous Dataset** (*2026-12-07*; Zhang et al., Data in Brief 2025; Voxel51 MCAP repackaging), raw under `$IRWM_DATA_ROOT/cmht-autonomous-driving/data/<drive>.mcap` (read-only, 58 GB, 4 drives: `dusk_clear_0`, `night_rain_{0,1,2}`). Thermal FLIR A65 640×512 `mono8` and RGB Logitech Brio 1280×720 `bgr8`, both ≈ 10 Hz (LiDAR-triggered), with 2D boxes projected from the 3D LiDAR labels (`/Labels_2D_ir`, `/Labels_2D_front`). Frames are extracted once (`projects/data_stats/extract_cmht.py`) to the cache, lossless:
 ```
@@ -192,6 +201,7 @@ Location: `$IRWM_CACHE_ROOT/predictions/<wm_tag>/<modality>/<clip_set>.h5`, with
   - Contents: gzipped JSON with the COCO results list (all ≤ 300 boxes per frame, FLIR px), the head and encoder provenance, and per-image `video_id`/`frame_index` plus the split's `video_tags`.
   - Write-once: an existing file is replaced only with `overwrite=true`.
   - Written and read only through `irwm.detection.inference` (`save_detections` / `load_detections`). Consumers re-score with `coco_map` instead of running inference again.
+- **KAIST world-model outputs** *(K4, K5)*: `$IRWM_OUTPUT_ROOT/worldmodel/kaist/<clip_set>/<wm_tag>/<encoder_tag>/`, with `<camera>_l1maps.npz` (per-clip L1 / SmoothL1 / cosine and 32×40 L1 maps of pred and copy-last against real), `detections/<head>/<camera>_<variant>.json.gz` (variant `real` / `pred` / `copy_last`, same format as above) and `wm_kaist.json` (provenance, GPU, timing). Multi-step runs go under `rollout/h<h>/` with the same keys. Write-once. Predicted features are not cached (§4.3 is still the plan for FLIR); detections and L1 maps are enough to re-score.
 
 ## 5. SLURM rules
 - Every entry point runs headless, takes no interactive input, and is fully described by its Hydra config.
@@ -270,9 +280,18 @@ Updated by every feature when it is marked done. Status: ☐ planned · ◐ in p
 | Frozen-encoder kinds `dinopca`/`dino3072` (`build_frozen_encoder`, `frozen_encoder_from_config`, `encode`, `out_channels`, `tag`; `native640` rejected) + optional learned `FeatureStem.in_proj` (3072→1152) | `lib/irwm/features/encoder.py`, `lib/irwm/detection/{stem,detector}.py` | F17 | ✓ (dinopca heads load strictly) |
 | MAE ViTDet: `ViTDetDINO`, `vitdet_from_config`, `load_mae_weights`, `vitdet_param_groups` (layer decay 0.7 / flat ×0.1), pinned MAE weights, `native640` policy, `conf/detector/vitdet_mae.yaml` | `lib/irwm/detection/{vitdet,mae_assets}.py`, `lib/irwm/features/preprocess.py` | F17 | ✓ (GPU step, 1050 Ti) |
 | Label-space-aware scoring (`to_flir_detections(label_to_category_id)`, `coco_map(class_names)`), `AlignedDetectionDataModule`, `DetectorModule` (frozen-encoder or ViTDet mode, GPU recorded), `frozen_vitdet` export/load, frozen names `aligned_*` + `dataset` in meta | `lib/irwm/detection/{coco_val,lightning,frozen,frozen_vitdet}.py`, `lib/irwm/data/detection.py` | F18 | ✓ |
-| Aligned training: `train_aligned.py` (20 ep, drop at 14, val every epoch, smoke mode, auto-export), `conf/aligned/*`, `export.py`; launcher `slurm/train_aligned.sh` (one job per head, `MAE_GRES`, `--dry-run`); `submit.sh` `IRWM_SUBMIT_DRY_RUN` | `projects/detection/`, `slurm/` | F18 | ◐ (local chain ✓; cluster runs pending) |
-| Aligned evaluation: `predict_heads`/`HeadGroup` (encode once per encoder kind), R12 dataset checks, `evaluate_aligned`/`merge_aligned`, Table B renderer; `eval_aligned.py` (`mode=run|merge`), `slurm/eval_aligned.sh` | `lib/irwm/detection/inference.py`, `lib/irwm/eval/aligned_{eval,table}.py`, `projects/detection/` | F19 | ◐ (local chain ✓; cluster run pending) |
+| Aligned training: `train_aligned.py` (20 ep, drop at 14, val every epoch, smoke mode, auto-export), `conf/aligned/*`, `export.py`; launcher `slurm/train_aligned.sh` (one job per head, `MAE_GRES`, `--dry-run`); `submit.sh` `IRWM_SUBMIT_DRY_RUN` | `projects/detection/`, `slurm/` | F18 | ✓ (SLURM 5531172–5531177, 2026-11-16) |
+| Aligned evaluation: `predict_heads`/`HeadGroup` (encode once per encoder kind), R12 dataset checks, `evaluate_aligned`/`merge_aligned`, Table B renderer; `eval_aligned.py` (`mode=run|merge`), `slurm/eval_aligned.sh` | `lib/irwm/detection/inference.py`, `lib/irwm/eval/aligned_{eval,table}.py`, `projects/detection/` | F19 | ✓ (SLURM 5532481–5532482, L4, 2026-11-16) |
 | Phase 2b integration tests (head names, encoder↔head, GT round trip AP = 1 for both policies, train→export→eval chain on GPU) | `tests/test_aligned_integration.py` | F16–F19 | ✓ |
+| KAIST-Paired readers: `KaistSplit`/`KaistRecord` (person / cyclist + ignore regions, `merge_cyclist`, occlusion GT `to_coco_gt(occlusion=...)`, `train_eval_ids`, `subset`, `time_of_day`) | `lib/irwm/data/kaist.py`, `tests/test_kaist.py` | K1 | ✓ |
+| `KaistDetectionDataModule` (empty-frame negative sampling `empty_ratio`, train-eval subset, occlusion and empty-frame metrics) + training augmentation (`irwm.data.augment`) | `lib/irwm/data/detection.py`, `lib/irwm/data/augment.py` | K2 | ✓ |
+| KAIST training: `train_kaist.py` (20 ep, ×0.1 from epoch 15, val every 2), `conf/train_kaist.yaml`, `conf/kaist/*`, `conf/kaist_regime/augreg.yaml`; frozen heads `kaist_dinopca[_aug|_augpt|_aug100|_augpt100]_{rgb,ir}` (dataset `kaist`; reference heads `kaist_dinopca_aug_{rgb,ir}`); launchers `slurm/train_kaist.sh`, `slurm/train_kaist_augreg.sh` | `projects/detection/`, `lib/irwm/detection/frozen.py`, `slurm/` | K2 | ✓ (L4 / V100S, 2026-11-27 to 11-30) |
+| KAIST test inference (`infer_kaist.py`, `conf/infer_kaist.yaml`, `slurm/infer_kaist.sh`; detections only, scored locally) | `projects/detection/` | K2 | ✓ |
+| KAIST clip sets: `KaistClipSet`/`KaistClip` (condition D, max-disjoint packing), committed `kaist_test_D_s4_c4f1` (1,400 clips) + `_frames.txt` / `_back2_frames.txt` staging lists | `lib/irwm/data/kaist_clips.py`, `lib/irwm/data/clip_sets/` | K3 | ✓ |
+| One-step DINO-Foresight adapter `predict_next` (zero-shot `dinof_highres`, 32×40 interpolated positions, fp16) | `lib/irwm/worldmodel/foresight.py` | K4 (part of F10) | ✓ |
+| KAIST world-model jobs: `wm_kaist.py` (real / pred / copy-last, L1 maps, detections), `wm_kaist_rollout.py` (h = 2, 3), configs, `slurm/wm_kaist{,_rollout}.sh` | `projects/detection/`, `tests/test_wm_kaist{,_rollout}.py`, `slurm/` | K4, K5 | ✓ K4 (job 5541135, V100S); ◐ K5 (not analysed) |
+| TIDE error analysis (`tide`, `_evaluate`, per-class ΔAP50, matches `coco_map`) | `lib/irwm/eval/tide.py`, `tests/test_tide.py` | F19, K4 | ✓ |
+| Video-level bootstrap for paired contrasts (difference in differences, fraction of AP kept) | `lib/irwm/eval/` | K6 | ☐ |
 | CMHT readers: `CmhtSplit`/`CmhtRecord`/`CmhtImageDataset` (car / van / truck + ignore regions, revised 2026-12-07; time-window splits, `to_coco_gt`, `train_eval_ids`, `load_index`/`frame_times`); committed split set `cmht_v1` | `lib/irwm/data/cmht.py`, `lib/irwm/data/cmht_splits/` | CMHT | ✓ (ctdesk236, 2026-12-07) |
 | CMHT extraction (MCAP → PNG + `index.json`, resumable, empty images skipped) + entry point; needs `mcap`, `mcap-ros2-support` | `lib/irwm/data/cmht_extract.py`, `projects/data_stats/extract_cmht.py` | CMHT | ✓ (ctdesk236) |
 | `CmhtDetectionDataModule` (KAIST negative sampling, `drives`, `split_set`) | `lib/irwm/data/detection.py` | CMHT | ✓ |
