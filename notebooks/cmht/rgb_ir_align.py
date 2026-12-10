@@ -65,10 +65,10 @@ def load_drive(name: str) -> Drive:
         lt = np.asarray(c["log_time_ns"], dtype=np.int64)
         frames = []
         for k in sorted(int(f) for f in c["labels"]):
-            xywh, _, oids, classes, _, _ = parse_labels(c["labels"][str(k)], *SIZE[cam])
-            xyxy = np.c_[xywh[:, :2], xywh[:, :2] + xywh[:, 2:]].astype(np.float64)
-            frames.append(Frame(k, int(lt[k]), {int(o): b for o, b in zip(oids, xyxy)},
-                                {int(o): s for o, s in zip(oids, classes)}))
+            p = parse_labels(c["labels"][str(k)], *SIZE[cam])
+            xyxy = np.c_[p.boxes[:, :2], p.boxes[:, :2] + p.boxes[:, 2:]].astype(np.float64)
+            frames.append(Frame(k, int(lt[k]), {int(o): b for o, b in zip(p.object_ids, xyxy)},
+                                {int(o): s for o, s in zip(p.object_ids, p.source_classes)}))
         cams[cam] = Camera(frames, np.array([f.t_ns for f in frames], dtype=np.int64), lt)
     return Drive(name, int(ix["t_start_ns"]), cams["rgb"], cams["thermal"])
 
@@ -289,6 +289,24 @@ def shift_A(A: np.ndarray, dx: float = 0.0, dy: float = 0.0) -> np.ndarray:
     B = A.copy()
     B[:, 2] += [dx, dy]
     return B
+
+
+def ncc_shift_map(e_rgb: np.ndarray, e_ir: np.ndarray, A: np.ndarray, DX, DY) -> np.ndarray:
+    """Edge NCC of warped RGB vs IR for every integer extra shift (dx in DX, dy in DY): [len(DY), len(DX)].
+
+    Same as warping with ``shift_A(A, dx, dy)`` for each shift (a translation added to A is a translation
+    of the warped image), but the RGB edge map is warped once and then shifted by slicing.
+    """
+    w, m = warp_rgb_to_ir(e_rgb, A)
+    out = np.full((len(DY), len(DX)), np.nan)
+    for a, dy in enumerate(DY):
+        for b, dx in enumerate(DX):
+            dx, dy = int(dx), int(dy)
+            # warped pixel (x, y) moves to (x + dx, y + dy)
+            ys, yd = (slice(0, IR_H - dy), slice(dy, IR_H)) if dy >= 0 else (slice(-dy, IR_H), slice(0, IR_H + dy))
+            xs, xd = (slice(0, IR_W - dx), slice(dx, IR_W)) if dx >= 0 else (slice(-dx, IR_W), slice(0, IR_W + dx))
+            out[a, b] = ncc(w[ys, xs], e_ir[yd, xd], m[ys, xs])
+    return out
 
 
 def box_edge_contrast(e: np.ndarray, b: np.ndarray) -> float:
