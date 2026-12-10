@@ -531,3 +531,14 @@ def test_container_accepts_empty_overrides(script):
     cfg = OmegaConf.create({"detector": {"overrides": None}, "a": {"b": 1}})
     assert mod._container(cfg.detector.get("overrides") or {}) == {}
     assert mod._container(cfg.a) == {"b": 1}
+
+
+@pytest.mark.parametrize("path", ["lib/irwm/data/dsert_splits/dsert_v1.json", "lib/irwm/data/cmht_splits/cmht_v1.json",
+                                  "lib/irwm/data/clip_sets/flir_test_fs5_c4f6_cs10.json"])
+def test_committed_json_not_gitignored(path):
+    """Regression (2026-12-10): the blanket ``*.json`` rule in .gitignore kept dsert_v1.json out of the commit, so
+    both cluster trainings died at setup. Every committed reference file needs its own ``!`` exception."""
+    res = subprocess.run(["git", "check-ignore", "-q", "--no-index", path], cwd=REPO)
+    if res.returncode == 128:
+        pytest.skip("not a git checkout")
+    assert res.returncode == 1, f"{path} is git-ignored: add a '!' exception to .gitignore"

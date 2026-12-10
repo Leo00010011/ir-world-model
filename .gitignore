@@ -38,6 +38,8 @@ Thumbs.db
 !lib/irwm/data/clip_sets/*.json
 # committed CMHT split windows (2026-12-07)
 !lib/irwm/data/cmht_splits/*.json
+# committed DSERT split sets (2026-12-10)
+!lib/irwm/data/dsert_splits/*.json
 /feature_extraction/
 outputs/*
 checkpoints/*
