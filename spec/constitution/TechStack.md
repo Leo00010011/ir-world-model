@@ -156,6 +156,17 @@ $IRWM_CACHE_ROOT/cmht/frames/<drive>/
 ```
 Label space car / van / truck (*revised 2026-12-07, user*: one class per source class, to study how the heads separate the three vehicle types). LongVehicle, Bus, Pedestrian, BicycleRider and BabyCart are ignore regions (crowd in scoring, not loss targets; train frames with only those are dropped), FireHydrant is background. Test has almost no trucks (RGB 17, thermal 0), so truck AP is read on val. The first mapping (car = Car+Van+LongVehicle, truck, bus, pedestrian) was replaced before any head was trained. The cluster reads a node-local copy staged by `slurm/stage_data.sh` (`cmht-frames`, exports `IRWM_CMHT_FRAMES_ROOT`). Splits are time windows per drive (15 s trims, 70/10/20 with 30 s gaps; `night_rain_2` train only), committed in `lib/irwm/data/cmht_splits/cmht_v1.json`. Details in `irwm.data.cmht`.
 
+**DSERT-RoLL** (*2026-12-10*; Cho, Kang, Jeong et al., CVPR 2026; HF `jeongyh98/DSERT-RoLL`, CC-BY-4.0), under `$IRWM_DATA_ROOT/dsert-roll/` (read-only, 14 GB: left RGB + left thermal + labels; notes in `notebooks/dsert/DSERT_DATASET.md`). 190 clips at 10 Hz, every frame labelled; RGB 1920×1200, thermal 480×384 8-bit tone-mapped (3 identical channels). Boxes are the 3D LiDAR cuboids projected into each camera, so both cameras label the same objects (same track ids). Read straight from `label.pkl` with an allow-list unpickler (no extraction step).
+```
+dsert-roll/
+├── split/{train,val}.txt                                # official, sequence level
+└── <Weather>/<YYYY_MM_DD_hh_mm_ss>/
+    ├── label.pkl                                        # {"meta", "info": [per frame]}, 2D boxes [x, y, w, h]
+    ├── rectified_crop_RGB_L/NNNN.jpg
+    └── rectified_THERMAL_L/NNNN.png
+```
+Label space vehicle / pedestrian / bike (no ignore regions). **Common field of view** (default `fov=common`): the reader crops RGB to x 259..1850 and thermal to x 7..474, y 15..369 (the region both cameras see under all 3 calibration sets, `derive_common_fov_crops`) and resamples both to 560×448, so the `native` policy is an identity and both heads see the same scene at the same object scale (identical visible objects in 99.6 % of frames; uncropped 95.5 %). Splits `dsert_v1` (`lib/irwm/data/dsert_splits/`): test = official val (58 sequences), val = 20 sequences carved from official train by sequence, stratified by weather × light, train = 112. `image_id = seq_no·1000 + frame_idx`, the same instant in both cameras. The cluster reads a node-local copy staged by `slurm/stage_data.sh` (`dsert-roll`, `IRWM_STAGE_DSERT_MODALITIES`). Details in `irwm.data.dsert`.
+
 ### 4.2 Feature cache (HDF5)
 Location: `$IRWM_CACHE_ROOT/features/<encoder_tag>/<modality>/<split>.h5`, where `encoder_tag = dinov2_vitb14reg_448x896_l3-6-9-12_pca1152` (`irwm.features.encoder.encoder_tag(policy)`: `…_448x896crop_…` for `crop`, `…_448x560_…` for `native`).
 
@@ -266,6 +277,9 @@ Updated by every feature when it is marked done. Status: ☐ planned · ◐ in p
 | CMHT extraction (MCAP → PNG + `index.json`, resumable, empty images skipped) + entry point; needs `mcap`, `mcap-ros2-support` | `lib/irwm/data/cmht_extract.py`, `projects/data_stats/extract_cmht.py` | CMHT | ✓ (ctdesk236) |
 | `CmhtDetectionDataModule` (KAIST negative sampling, `drives`, `split_set`) | `lib/irwm/data/detection.py` | CMHT | ✓ |
 | CMHT training: `train_cmht.py` (KAIST baseline recipe: 20 ep, drop at 15, val every 2, flip only; smoke mode, auto-export), `conf/train_cmht.yaml`, `conf/cmht/cmht_dinopca_{rgb,ir}.yaml`; frozen names `cmht_dinopca_{rgb,ir}` (dataset `cmht`); launcher `slurm/train_cmht.sh`; staging entry `cmht-frames` | `projects/detection/`, `lib/irwm/detection/frozen.py`, `slurm/` | CMHT | ◐ (CPU tests + local fake staging ✓; cluster runs pending) |
+| DSERT-RoLL readers: `DsertSplit`/`DsertRecord`/`DsertImageDataset` (safe `label.pkl` loading, common-FOV crop + resample, `fov=common|full`, `to_coco_gt`, `train_eval_ids`), `common_fov`/`derive_common_fov_crops`, committed split set `dsert_v1` + builder `projects/data_stats/dsert_splits.py` | `lib/irwm/data/dsert.py`, `lib/irwm/data/dsert_splits/`, `projects/data_stats/` | DSERT | ✓ (ctdesk236, 2026-12-10; 4 `data` tests on the real download) |
+| `DsertDetectionDataModule` (KAIST negative sampling, `fov`, `train_stride`, `sequences`) | `lib/irwm/data/detection.py` | DSERT | ✓ |
+| DSERT training: `train_dsert.py` (KAIST baseline recipe: 20 ep, drop at 15, val every 2, flip only; smoke mode, auto-export), `conf/train_dsert.yaml`, `conf/dsert/dsert_dinopca_{rgb,ir}.yaml`; frozen names `dsert_dinopca_{rgb,ir}` (dataset `dsert`); launcher `slurm/train_dsert.sh`; staging entry `dsert-roll` | `projects/detection/`, `lib/irwm/detection/frozen.py`, `slurm/` | DSERT | ◐ (CPU tests + local staging ✓; cluster runs pending) |
 | COCO evaluator (6-class AP/AP50 with ignore regions, per-horizon, CIs) | `lib/irwm/eval/` | F6 | ☐ |
 | DINO-Foresight adapter + prediction cache | `lib/irwm/worldmodel/` | F10–F11 | ☐ |
 | Pinned artefacts (HF rev `9174a31e`, DINOv2 hub commits, SHA-256 manifests, `$IRWM_CKPT_ROOT/{dino_foresight,torch_hub}` layout) | `lib/irwm/worldmodel/assets.py` | F1 | ✓ (manifests verified on ctcomp3) |

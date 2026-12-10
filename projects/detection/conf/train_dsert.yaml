@@ -1,0 +1,92 @@
+# Train one DSERT-RoLL detector (2026-12-10): dsert_dinopca_rgb (left RGB camera) or dsert_dinopca_ir (left
+# thermal camera), picked by `dsert=<name>` (conf/dsert/<name>.yaml). Goal: an RGB and an IR head on paired
+# 10 Hz video with the same objects labelled in both cameras, then the world-model check.
+# Each head is its own SLURM job; submit both with slurm/train_dsert.sh:
+#   bash slurm/train_dsert.sh ctcomp3            # 2 jobs in parallel
+#   bash slurm/train_dsert.sh ctcomp3 --smoke    # 2 short pipeline checks
+# Data (irwm.data.dsert, split set dsert_v1): each camera's own 2D boxes, which are the 3D LiDAR cuboids
+#   projected into it (looser than hand-drawn boxes, occlusion-blind, identical objects in both cameras).
+#   Splits: train 112 / val 20 sequences carved from the official train (by sequence, stratified by
+#   weather x light), test = the official val (58 sequences, never used here).
+#   Field of view (dsert.fov): `common` crops both cameras to the region both see and resamples it to 560x448,
+#   so both heads see the same scene at the same object scale (identical visible objects in 99.6 % of frames,
+#   box heights within ~1 %); `full` keeps native frames (then `native` centre-crops RGB to 5:4, which cuts
+#   thermal-visible objects on the right and keeps RGB-only ones on the left: not a fair comparison).
+#   Negatives: every epoch trains on all frames with a box plus round(data.empty_ratio x positives) frames
+#   with no box, drawn afresh each epoch (KAIST's sampler; ~1.9k empty frames, so 0.25 takes all of them).
+# Label space (2026-12-10): vehicle = 0, pedestrian = 1, bike = 2 (the dataset's classes, no ignore regions).
+#   Bike is small: val 151 boxes from few tracks; its AP is noisy.
+# Recipe: the 2026-11-27 KAIST "baseline", as for CMHT: flip only, wd 1e-4, the full F7 head, 20 epochs,
+#   AdamW lr 1e-4 for epochs 0-14, x0.1 for epochs 15-19; validation every 2 epochs.
+# Every validation scores two sets and logs, for each, AP (mAP@[.5:.95] over the 3 classes), AP50, AP_/AP50_<class>:
+#     val/*         the val sequences, every labelled frame (dsert.val_stride = 1, 2,508 frames)
+#     train_eval/*  a fixed train subset, every `dsert.train_eval_stride`-th frame per sequence, no flip
+#   and per frame subset: <set>_nonempty/* (AP) and <set>_empty/* (FPPI@t, frac_fp@t).
+#   The best val/AP checkpoint is kept (+ last.ckpt) and exported as the frozen head.
+defaults:
+  - irwm_base
+  - _self_
+  - dsert: ???             # dsert_dinopca_<rgb|ir>; it overrides the values below
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: detection
+dataset: dsert
+modality: ???              # set by the head file: rgb | thermal
+name: ???                  # = frozen export name
+msda: cuda                 # detrex deformable attention: cuda (compiled op, cluster) | auto | pytorch
+
+dsert:
+  fov: common              # common (both cameras cropped to the shared view) | full (native frames)
+  frame_size: [560, 448]   # (W, H) of the common-FOV frame; must equal the native encoder input
+  train_stride: 1          # 1 = every labelled train frame (13.5k); 2 halves the epoch (10 Hz frames are near duplicates)
+  val_stride: 1            # val: every labelled frame of the 20 val sequences
+  train_eval_stride: 10    # train-set metrics: 1 in 10 frames per sequence (~1 s) = ~1.4k frames; null = off
+  fp_thresholds: [0.3, 0.5]  # score thresholds of the empty-frame metrics (FPPI@t, frac_fp@t)
+  sequences: null          # null = every sequence; a list ("Weather/YYYY_MM_DD_hh_mm_ss") restricts every split
+
+data:
+  batch_size: 16
+  num_workers: ${cluster.num_workers}
+  flip_p: 0.5
+  empty_ratio: 0.25        # empty frames per epoch / positive frames; 0 = drop them, all = keep every one
+  augment:                 # train frames only (irwm.data.augment); off in the baseline recipe
+    enabled: false
+    scale_range: [0.8, 1.5]
+    min_visible: 0.25
+    rgb: {brightness: 0.3, contrast: 0.3, saturation: 0.3, hue: 0.02}
+    thermal: {brightness: 0.2, contrast: 0.3, gamma: [0.7, 1.4]}
+
+optim:                     # F8 AdamW (detrex common/optim.py)
+  lr: 1.0e-4
+  betas: [0.9, 0.999]
+  weight_decay: 1.0e-4
+  backbone_lr_factor: 1.0  # F8 E1
+  lr_drop_epoch: 15        # x0.1 from epoch 15: 15 epochs high lr, 5 low (KAIST baseline)
+
+trainer:
+  max_epochs: 20
+  precision: 16-mixed
+  accumulate_grad_batches: 1
+  gradient_clip_val: 0.1
+  check_val_every_n_epoch: 2   # validations after epochs 2, 4, ..., 20
+  log_every_n_steps: 50
+
+encoder:
+  policy: native           # the reader already delivers 560x448 (5:4) frames: an identity crop and resize
+  attention: sdpa          # the encoder of det_rgb / det_ir (TechStack §3.2)
+
+detector:
+  num_classes: 3           # irwm.data.dsert.DSERT_NUM_CLASSES: vehicle, pedestrian, bike
+
+export:                    # after a COMPLETE (non-smoke) fit, rank 0 exports best-eNNN.ckpt as the frozen head
+  enabled: true            # $IRWM_CKPT_ROOT/detection/frozen/<name>/
+  overwrite: false
+
+smoke:                     # fast pipeline check (never exports): train and validate on the first n_frames
+  enabled: false           # non-empty train frames, constant lr, no flip
+  n_frames: 32
+  max_steps: 60
+  eval_every: 30

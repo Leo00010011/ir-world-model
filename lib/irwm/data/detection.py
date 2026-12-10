@@ -22,6 +22,9 @@ loads aligned train / aligned val (person + car, no ignore regions). FLIR v2 beh
 
 CMHT (2026-12-07): ``CmhtDetectionDataModule`` loads the CMHT time-window splits (``irwm.data.cmht``) with
 the KAIST module's negative sampling.
+
+DSERT-RoLL (2026-12-10): ``DsertDetectionDataModule`` loads the ``dsert_v1`` splits (``irwm.data.dsert``), both
+cameras cropped to their common field of view, with the same negative sampling.
 """
 
 from __future__ import annotations
@@ -472,6 +475,94 @@ class CmhtDetectionDataModule(KaistDetectionDataModule):
         if self.train_eval_stride is not None:
             ids = train_eval_ids(train_split, self.train_eval_stride)
             if self.train_image_ids is not None:  # smoke mode: score only frames that are trained on
+                wanted = set(self.train_image_ids)
+                ids = [i for i in ids if i in wanted] or sorted(wanted)
+            self.train_eval_set = FlirDetectionDataset(train_split, policy=self.policy, flip_p=0.0,
+                                                       filter_empty=False, image_ids=ids)
+            self.train_eval_gt, self.train_eval_variants = self._gts(
+                train_split.subset(self.train_eval_set._image_ids()))
+            self.train_eval_subsets, self.train_eval_negatives = self._frame_subsets(self.train_eval_set, train_split)
+
+
+class DsertDetectionDataModule(KaistDetectionDataModule):
+    """DSERT-RoLL (``irwm.data.dsert``): train (flip, negatives drawn per epoch), val, optional fixed train subset.
+
+    Same loaders, negative sampling (``empty_ratio`` / ``EmptyMixSampler``), ``augment``, ``val_stride``,
+    ``train_eval_stride`` and smoke-mode arguments as ``KaistDetectionDataModule``, on the ``dsert_v1`` splits
+    (``train`` / ``val`` carved from the official train; the official val is ``test``). Each camera trains on its
+    own boxes, which are the same 3D objects projected into it. ``fov="common"`` (default) crops both cameras to
+    the region both see and resamples it to ``frame_size``; ``fov="full"`` keeps native frames.
+    ``train_stride`` keeps 1 labelled frame in ``train_stride`` per sequence for training (10 Hz frames are near
+    duplicates); 1 = every frame. ``sequences`` restricts every split. No ignore regions, no occlusion levels.
+    GT categories are ``{1: vehicle, 2: pedestrian, 3: bike}``.
+    """
+
+    def __init__(self, *, root=None, fov: str = "common", frame_size: Sequence[int] | None = None,
+                 split_set: dict | None = None, sequences: Sequence[str] | None = None, train_stride: int = 1,
+                 val_stride: int = 1, train_eval_stride: int | None = None, empty_ratio: EmptyRatio = 0.25,
+                 seed: int = 0, augment: Callable | None = None, **kwargs) -> None:
+        from irwm.data.dsert import FRAME_SIZE
+
+        super().__init__(root=root, val_stride=val_stride, train_eval_stride=train_eval_stride,
+                         occlusion_variants={}, empty_ratio=empty_ratio, seed=seed, augment=augment, **kwargs)
+        if fov not in ("common", "full"):
+            raise ValueError(f"fov must be 'common' or 'full', got {fov!r}")
+        if int(train_stride) < 1:
+            raise ValueError(f"train_stride must be >= 1, got {train_stride}")
+        self.fov = fov
+        self.frame_size = tuple(FRAME_SIZE if frame_size is None else (int(v) for v in frame_size))
+        self.split_set = split_set
+        self.sequences = None if sequences is None else tuple(sequences)
+        self.train_stride = int(train_stride)
+
+    @property
+    def class_names(self) -> tuple[str, ...]:
+        from irwm.data.dsert import DSERT_CLASS_NAMES
+
+        return DSERT_CLASS_NAMES
+
+    @property
+    def label_to_category_id(self) -> dict[int, int]:
+        from irwm.data.dsert import DSERT_LABEL_TO_CATEGORY_ID
+
+        return dict(DSERT_LABEL_TO_CATEGORY_ID)
+
+    def load_split(self, split: str):
+        """``DsertSplit.load`` of ``split`` with this module's root, fov, frame size, split set and sequences."""
+        from irwm.data.dsert import DsertSplit
+
+        seqs = None
+        if self.sequences is not None:
+            doc = self.split_set
+            if doc is None:
+                from irwm.data.dsert import load_split_set
+
+                doc = load_split_set()
+            seqs = [s for s in self.sequences if s in set(doc["splits"][split])]
+        return DsertSplit.load(self.modality, split, self.root, fov=self.fov, frame_size=self.frame_size,
+                               split_set=self.split_set, sequences=seqs)
+
+    def setup(self, stage: str | None = None) -> None:
+        if self.train_set is not None:
+            return
+        from irwm.data.dsert import train_eval_ids
+
+        train_split = self.load_split("train")
+        if self.val_split == "train":
+            val_split, val_ids = train_split, self.val_image_ids
+        else:
+            val_split = self.load_split("val")
+            val_ids = self.val_image_ids if self.val_image_ids is not None else train_eval_ids(val_split, self.val_stride)
+        if self.train_image_ids is None and self.train_stride > 1:
+            self.train_image_ids = train_eval_ids(train_split, self.train_stride)
+        self._setup_train(train_split)
+        self.val_set = FlirDetectionDataset(val_split, policy=self.policy, flip_p=0.0,
+                                            filter_empty=False, image_ids=val_ids)
+        self.val_gt, self.val_variants = self._gts(val_split.subset(self.val_set._image_ids()))
+        self.val_subsets, self.val_negatives = self._frame_subsets(self.val_set, val_split)
+        if self.train_eval_stride is not None:
+            ids = train_eval_ids(train_split, self.train_eval_stride)
+            if self.train_image_ids is not None:  # smoke mode / train_stride: score only frames trained on
                 wanted = set(self.train_image_ids)
                 ids = [i for i in ids if i in wanted] or sorted(wanted)
             self.train_eval_set = FlirDetectionDataset(train_split, policy=self.policy, flip_p=0.0,

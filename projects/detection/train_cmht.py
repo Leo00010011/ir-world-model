@@ -64,7 +64,10 @@ class ValRecorder(Callback):
                                  "metrics": metrics})
 
 
-def _container(node: DictConfig) -> dict:
+def _container(node: DictConfig | dict) -> dict:
+    """A plain container of ``node``; a plain dict (e.g. the ``or {}`` default of an empty node) passes through."""
+    if not OmegaConf.is_config(node):
+        return dict(node)
     return OmegaConf.to_container(node, resolve=True)  # type: ignore[return-value]
 
 

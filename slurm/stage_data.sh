@@ -17,9 +17,14 @@
 #                           $IRWM_CACHE_ROOT/cmht/frames/<drive>/index.json + <drive>/<modality>/*.png for the
 #                           modalities in $IRWM_STAGE_CMHT_MODALITIES (default "rgb thermal"). Also exports
 #                           IRWM_CMHT_FRAMES_ROOT (read by irwm.data.cmht.cmht_frames_root) at the copy.
+#   dsert-roll              DSERT-RoLL (2026-12-10): split/, every <Weather>/<seq>/label.pkl and the image dirs of
+#                           the modalities in $IRWM_STAGE_DSERT_MODALITIES (default "rgb thermal"; rgb =
+#                           rectified_crop_RGB_L ≈ 15 GB, thermal = rectified_THERMAL_L ≈ 5 GB). Read via
+#                           $IRWM_DATA_ROOT/dsert-roll as usual (irwm.data.dsert.dsert_root).
 # e.g. IRWM_STAGE_DATASETS="aligned/align" source slurm/stage_data.sh
 #      IRWM_STAGE_DATASETS="kaist-cvpr15 kaist-paired" IRWM_STAGE_KAIST_CAMERAS=lwir source slurm/stage_data.sh
 #      IRWM_STAGE_DATASETS="cmht-frames" IRWM_STAGE_CMHT_MODALITIES=thermal source slurm/stage_data.sh
+#      IRWM_STAGE_DATASETS="dsert-roll" IRWM_STAGE_DSERT_MODALITIES=thermal source slurm/stage_data.sh
 # Afterwards IRWM_DATA_ROOT holds ONLY the staged datasets: stage everything the job reads.
 # $LOCAL_SCRATCH is wiped when the job ends: the copy is read-only input, never write results there.
 # Subdirectories are copied in parallel (the shared filesystem is latency-bound on small files).
@@ -82,6 +87,28 @@ _irwm_cmht_parts() {
     done
 }
 
+# _irwm_dsert_dirs: the DSERT image dir name of every staged modality, one per line.
+_irwm_dsert_dirs() {
+    local m
+    for m in ${IRWM_STAGE_DSERT_MODALITIES:-rgb thermal}; do
+        case "${m}" in
+            rgb) echo rectified_crop_RGB_L ;;
+            thermal) echo rectified_THERMAL_L ;;
+            *) echo "[stage] bad DSERT modality '${m}' (rgb | thermal)" >&2; return 1 ;;
+        esac
+    done
+}
+
+# _irwm_dsert_files <src>: relative paths of split/*, every label.pkl and every file of the staged image dirs.
+_irwm_dsert_files() {
+    local dirs d args=()
+    dirs="$(_irwm_dsert_dirs)" || return 1
+    for d in ${dirs}; do args+=(-o -path "./*/*/${d}/*"); done
+    # find's -path wildcards also match "/", so the hf CLI's .cache/ (lock + metadata files) is pruned first.
+    (cd "$1" && find . -path ./.cache -prune -o -type f \( -path './split/*' -o -path './*/*/label.pkl' "${args[@]}" \) \
+        -print | sed 's|^\./||')
+}
+
 # _irwm_src <name>: where a dataset is copied from ($IRWM_DATA_ROOT/<name>; the cache for cmht-frames).
 _irwm_src() {
     if [[ "$1" == cmht-frames ]]; then
@@ -137,8 +164,25 @@ _irwm_stage_one() {
             for d in "${subdirs[@]}"; do n_png=$(( n_png + $(find "${src}/${d}" -type f | wc -l) )); done
             echo $(( n_idx + n_png ))
             ;;
+        dsert-roll)
+            # One tar pipe per top-level dir (split/ and the 6 weathers); parents are created first (see
+            # _irwm_copy_listed for the race this avoids).
+            local list group pids=() rc=0 p
+            list="$(mktemp)"
+            _irwm_dsert_files "${src}" > "${list}" || { rm -f "${list}"; return 1; }
+            mkdir -p "${dst}" && awk -F/ 'NF > 1 { NF--; print }' OFS=/ "${list}" | sort -u \
+                | (cd "${dst}" && xargs -r mkdir -p) || { rm -f "${list}"; return 1; }
+            for group in $(cut -d/ -f1 "${list}" | sort -u); do
+                ( grep "^${group}/" "${list}" | tar -C "${src}" -cf - -T - | tar -C "${dst}" -xf - ) >&2 &
+                pids+=($!)
+            done
+            for p in "${pids[@]}"; do wait "${p}" || rc=1; done
+            wc -l < "${list}"
+            rm -f "${list}"
+            return "${rc}"
+            ;;
         *)
-            echo "[stage] unknown dataset '${name}'; known: teledyne_flir_adas_v2 aligned/align kaist-cvpr15 kaist-paired cmht-frames" >&2
+            echo "[stage] unknown dataset '${name}'; known: teledyne_flir_adas_v2 aligned/align kaist-cvpr15 kaist-paired cmht-frames dsert-roll" >&2
             return 1
             ;;
     esac
@@ -150,6 +194,8 @@ _irwm_need_kb() {  # _irwm_need_kb <name> <src>: KB that will be copied
         kaist-cvpr15) echo $(( $(_irwm_kaist_files images jpg | wc -l) * 250 )) ;;  # <= 250 KB per frame (37 GB / 190k)
         kaist-paired) echo $(( $(_irwm_kaist_files annotations txt "${IRWM_STAGE_KAIST_ANN_LIST:-}" | wc -l) * 4 )) ;;
         cmht-frames) (cd "$2" && du -sck $(_irwm_cmht_parts "$2") */index.json | tail -1 | cut -f1) ;;
+        dsert-roll) (cd "$2" && du -sck split */*/label.pkl $(for d in $(_irwm_dsert_dirs); do echo */*/"${d}"; done) \
+                     | tail -1 | cut -f1) ;;
         *) du -sk "$2" | cut -f1 ;;
     esac
 }
