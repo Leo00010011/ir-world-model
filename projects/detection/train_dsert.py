@@ -15,7 +15,9 @@ Variants: ``dsert_dinopca_aug_<rgb|ir>`` (2026-12-11) add the KAIST augreg regim
 its rider, and bike has only 12 train / 3 val tracks), a 2-class head (vehicle, pedestrian) selected on their mean AP.
 ``dsert_dinopca_augpt2_<rgb|ir>`` are the same, with the head initialised from the FLIR v2 head of the same camera
 (``pretrained.name`` ``det_rgb`` / ``det_ir``, class_map ``[2, 0]``: car → vehicle, person → pedestrian;
-``irwm.detection.pretrained``), for more diverse readers. Smoke mode turns augmentation off but still loads the
+``irwm.detection.pretrained``), for more diverse readers. ``dsert_dinopca_ft2_<rgb|ir>`` fine-tune the same FLIR
+heads conservatively: their architecture unchanged (every tensor but the class rows copied), lr 2e-5, wd 1e-4,
+augmentation (``conf/dsert_regime/finetune.yaml``). Smoke mode turns augmentation off but still loads the
 pretrained head.
 
 Each validation scores the val sequences (``val/*``) and a fixed train subset (``train_eval/*``): AP, AP50 and

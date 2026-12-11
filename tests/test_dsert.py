@@ -439,6 +439,17 @@ class TestConfigs:
         dsert = OmegaConf.load(PROJECT / "conf" / "dsert_regime" / "augreg.yaml")
         assert OmegaConf.to_container(kaist) == OmegaConf.to_container(dsert)  # identical regime
 
+    @pytest.mark.parametrize("cam,modality", [("rgb", "rgb"), ("ir", "thermal")])
+    def test_finetune_heads(self, irwm_env, cam, modality):
+        cfg = _compose([f"dsert=dsert_dinopca_ft2_{cam}"])
+        _entry().check_config(cfg)
+        assert cfg.name == f"dsert_dinopca_ft2_{cam}" and cfg.modality == modality
+        assert cfg.dsert.merge_bike and cfg.detector.num_classes == 2
+        assert cfg.pretrained.name == f"det_{cam}" and list(cfg.pretrained.class_map) == [2, 0]
+        assert not cfg.detector.get("overrides")  # FLIR architecture unchanged: no layer / query cuts, no dropout
+        assert cfg.optim.lr == 2e-5 and cfg.optim.weight_decay == 1e-4 and cfg.data.augment.enabled
+        assert cfg.trainer.max_epochs == 20 and cfg.optim.lr_drop_epoch == 15
+
     @pytest.mark.parametrize("variant", ["aug2", "augpt2"])
     @pytest.mark.parametrize("cam,modality", [("rgb", "rgb"), ("ir", "thermal")])
     def test_merged_heads(self, irwm_env, variant, cam, modality):
@@ -501,6 +512,14 @@ class TestConfigs:
         assert torch.equal(d["detr.label_enc.weight"][0], s["detr.label_enc.weight"][2])  # vehicle <- car
         assert torch.equal(d["detr.label_enc.weight"][1], s["detr.label_enc.weight"][0])  # pedestrian <- person
         assert torch.equal(d["detr.class_embed.6.bias"], s["detr.class_embed.6.bias"][[2, 0]])
+        # ft2 keeps the FLIR architecture: nothing dropped or sliced, every non-class tensor identical
+        ft = _compose(["dsert=dsert_dinopca_ft2_ir"])
+        det = DINODetector(num_classes=ft.detector.num_classes, in_channels=ft.detector.in_channels,
+                           overrides=_entry()._container(ft.detector.get("overrides") or {}) or None)
+        rep = init_from_frozen(det, ft.pretrained.name, list(ft.pretrained.class_map), encoder_tag=tag)
+        assert rep["n_dropped"] == 0 and rep["query_sliced"] == 0 and rep["class_mapped"] > 0
+        d = det.state_dict()
+        assert all(torch.equal(d[k], s[k]) for k in d if not (".class_embed." in k or "label_enc" in k))
 
     def test_bad_config(self, irwm_env):
         check = _entry().check_config
@@ -529,7 +548,7 @@ class TestConfigs:
         assert frozen_dir("dsert_dinopca_rgb").name == "dsert_dinopca_rgb"
         assert FROZEN_DATASET["dsert_dinopca_aug_ir"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_ir"] == "thermal"
         assert FROZEN_DATASET["dsert_dinopca_aug_rgb"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_rgb"] == "rgb"
-        for v in ("aug2", "augpt2"):
+        for v in ("aug2", "augpt2", "ft2"):
             assert FROZEN_DATASET[f"dsert_dinopca_{v}_rgb"] == "dsert" and FROZEN_MODALITY[f"dsert_dinopca_{v}_ir"] == "thermal"
 
 
@@ -567,7 +586,8 @@ class TestLauncher:
         assert len(lines) == 1 and "dsert=dsert_dinopca_aug_ir" in lines[0] and "seed=1" in lines[0]
 
     @pytest.mark.parametrize("args,want", [
-        (["--merged"], ["aug2_rgb", "aug2_ir", "augpt2_rgb", "augpt2_ir"]),
+        (["--merged"], ["aug2_rgb", "aug2_ir", "augpt2_rgb", "augpt2_ir", "ft2_rgb", "ft2_ir"]),
+        (["--merged", "--init", "finetune"], ["ft2_rgb", "ft2_ir"]),
         (["--merged", "--init", "scratch"], ["aug2_rgb", "aug2_ir"]),
         (["--merged", "--init", "pretrained", "--only", "ir"], ["augpt2_ir"])])
     def test_merged_wrapper(self, tmp_path, args, want):
@@ -587,7 +607,10 @@ class TestLauncher:
         res = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "augpt2"], cwd=REPO,
                              capture_output=True, text=True, env=env)
         assert res.returncode == 1 and "det_ir/head.pt (missing)" in res.stderr
-        ok = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "augpt2_rgb"],
+        res = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "ft2_ir"], cwd=REPO,
+                             capture_output=True, text=True, env=env)
+        assert res.returncode == 1 and "det_ir/head.pt (missing)" in res.stderr
+        ok = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "augpt2_rgb,ft2_rgb"],
                             cwd=REPO, capture_output=True, text=True, env=env)
         assert ok.returncode == 0, ok.stderr
 

@@ -32,11 +32,13 @@
 #   dsert_dinopca_aug2_<rgb|ir>    from scratch
 #   dsert_dinopca_augpt2_<rgb|ir>  head initialised from the FLIR v2 head of the same camera (det_rgb / det_ir;
 #                                  car -> vehicle, person -> pedestrian), for more diverse readers
-#   Launch all four: bash slurm/train_dsert_augreg.sh ctcomp3 --merged
+#   dsert_dinopca_ft2_<rgb|ir>     conservative fine-tune of det_rgb / det_ir with its architecture unchanged
+#                                  (dsert_regime=finetune: lr 2e-5, wd 1e-4, augmentation, no dropout / layer cuts)
+#   Launch all six: bash slurm/train_dsert_augreg.sh ctcomp3 --merged   (--init scratch|pretrained|finetune: two)
 defaults:
   - irwm_base
   - _self_
-  - dsert_regime: baseline # baseline (KAIST 2026-11-27 recipe) | augreg; the head files pick it
+  - dsert_regime: baseline # baseline (KAIST 2026-11-27 recipe) | augreg | finetune; the head files pick it
   - dsert: ???             # dsert_dinopca[_aug]_<rgb|ir>; it overrides the values below
 
 hydra:

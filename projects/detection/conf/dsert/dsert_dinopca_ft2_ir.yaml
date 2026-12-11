@@ -1,0 +1,22 @@
+# @package _global_
+# DSERT-RoLL, left thermal camera (FLIR A65, rectified 480x384 8-bit): frozen DINOv2-Reg + Cityscapes PCA (1152-d),
+# bike merged into pedestrian (2 classes: vehicle, pedestrian), conservative fine-tune of the FLIR v2 head det_ir
+# with its architecture unchanged (dsert_regime/finetune.yaml: lr 2e-5, wd 1e-4, augmentation; 2026-12-11).
+defaults:
+  - override /dsert_regime: finetune
+modality: thermal
+name: dsert_dinopca_ft2_ir
+dsert:
+  merge_bike: true
+encoder:
+  kind: dinopca
+  policy: native           # common-FOV frame 467x354 -> 560x448 by the reader; native is then an identity
+detector:
+  num_classes: 2
+  in_channels: 1152
+  in_proj: null
+pretrained:
+  name: det_ir
+  class_map: [2, 0]        # vehicle <- FLIR car, pedestrian <- FLIR person
+wandb:
+  tags: [dsert, dsert_dinopca_ft2_ir, dinopca, ir, finetune, merged, pretrained]
