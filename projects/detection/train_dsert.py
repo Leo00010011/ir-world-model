@@ -10,6 +10,14 @@ draw of empty frames (``data.empty_ratio`` × positives, default 0.25). Splits: 
 never touched here). Recipe: ``conf/train_dsert.yaml``, the KAIST / CMHT baseline (20 epochs, lr 1e-4, ×0.1 from
 epoch 15, validation every 2 epochs, flip only).
 
+Variants: ``dsert_dinopca_aug_<rgb|ir>`` (2026-12-11) add the KAIST augreg regime (``conf/dsert_regime/augreg.yaml``).
+``dsert_dinopca_aug2_<rgb|ir>`` (2026-12-11) also merge bike into pedestrian (``dsert.merge_bike``: a bike box holds
+its rider, and bike has only 12 train / 3 val tracks), a 2-class head (vehicle, pedestrian) selected on their mean AP.
+``dsert_dinopca_augpt2_<rgb|ir>`` are the same, with the head initialised from the FLIR v2 head of the same camera
+(``pretrained.name`` ``det_rgb`` / ``det_ir``, class_map ``[2, 0]``: car → vehicle, person → pedestrian;
+``irwm.detection.pretrained``), for more diverse readers. Smoke mode turns augmentation off but still loads the
+pretrained head.
+
 Each validation scores the val sequences (``val/*``) and a fixed train subset (``train_eval/*``): AP, AP50 and
 per-class AP/AP50, then splits each set by frame: ``*_nonempty/*`` (AP on frames with a box) and
 ``*_empty/*`` (FPPI and the fraction of frames with a false positive at ``dsert.fp_thresholds``)::
@@ -78,9 +86,16 @@ def _sequences(cfg: DictConfig) -> tuple[str, ...] | None:
     return None if seqs is None else tuple(seqs)
 
 
+def dsert_class_names(cfg: DictConfig) -> tuple[str, ...]:
+    """The head's classes: vehicle / pedestrian / bike, or vehicle / pedestrian with ``dsert.merge_bike``."""
+    from irwm.data.dsert import DSERT_CLASS_NAMES, DSERT_MERGED_CLASS_NAMES
+
+    return DSERT_MERGED_CLASS_NAMES if cfg.dsert.get("merge_bike", False) else DSERT_CLASS_NAMES
+
+
 def check_config(cfg: DictConfig) -> None:
     """Fail fast on an inconsistent DSERT config (before any data or weights are loaded)."""
-    from irwm.data.dsert import DSERT_CLASS_NAMES, FRAME_SIZE
+    from irwm.data.dsert import FRAME_SIZE
     from irwm.detection.frozen import FROZEN_DATASET, FROZEN_MODALITY
     from irwm.detection.lightning import detector_arch
     from irwm.features.preprocess import POLICY_SIZE
@@ -91,9 +106,10 @@ def check_config(cfg: DictConfig) -> None:
         raise ValueError(f"{cfg.name!r} is not a DSERT head name (dsert_<backbone>_<rgb|ir>)")
     if FROZEN_MODALITY[cfg.name] != cfg.modality:
         raise ValueError(f"{cfg.name}: modality {cfg.modality!r}, expected {FROZEN_MODALITY[cfg.name]!r}")
-    if cfg.detector.num_classes != len(DSERT_CLASS_NAMES):
-        raise ValueError(f"detector.num_classes {cfg.detector.num_classes} != {len(DSERT_CLASS_NAMES)} "
-                         f"{DSERT_CLASS_NAMES}")
+    names = dsert_class_names(cfg)
+    if cfg.detector.num_classes != len(names):
+        raise ValueError(f"detector.num_classes {cfg.detector.num_classes} != {len(names)} {names} "
+                         f"(dsert.merge_bike={cfg.dsert.get('merge_bike', False)})")
     if detector_arch(cfg.detector) != "dino" or cfg.encoder.policy != "native":
         raise ValueError(f"{cfg.name}: DSERT heads use the frozen-encoder DINO head at policy 'native'")
     if cfg.dsert.fov not in ("common", "full"):
@@ -113,6 +129,16 @@ def check_config(cfg: DictConfig) -> None:
     seqs = _sequences(cfg)
     if seqs is not None and not seqs:
         raise ValueError("dsert.sequences must be null or a non-empty list")
+    pre = cfg.get("pretrained") or {}
+    if pre.get("name") is not None:
+        if pre["name"] not in FROZEN_DATASET or FROZEN_DATASET[pre["name"]] == "dsert":
+            raise ValueError(f"pretrained.name {pre['name']!r} must be a frozen head of another dataset "
+                             "(e.g. det_rgb / det_ir)")
+        if FROZEN_MODALITY[pre["name"]] != cfg.modality:
+            raise ValueError(f"pretrained.name {pre['name']!r} is a {FROZEN_MODALITY[pre['name']]} head, "
+                             f"this run is {cfg.modality}")
+        if len(pre.get("class_map") or []) != len(names):
+            raise ValueError(f"pretrained.class_map needs {len(names)} entries {names}, got {pre.get('class_map')}")
     aug = cfg.data.get("augment") or {}
     if aug.get("enabled"):
         from irwm.data.augment import DetectionAugment
@@ -138,7 +164,7 @@ def main(cfg: DictConfig) -> None:
     # Heavy imports after the checks, so a misconfigured machine fails in seconds.
     from irwm.data.augment import DetectionAugment
     from irwm.data.detection import DsertDetectionDataModule, first_nonempty_ids
-    from irwm.data.dsert import DSERT_CLASS_NAMES, DSERT_LABEL_TO_CATEGORY_ID, SPLIT_SET, dsert_root
+    from irwm.data.dsert import SPLIT_SET, dsert_root
     from irwm.detection.detrex_adapter import select_msda
     from irwm.detection.frozen import export_frozen
     from irwm.detection.lightning import DetectorModule
@@ -158,7 +184,7 @@ def main(cfg: DictConfig) -> None:
                      frame_size=list(cfg.dsert.frame_size), sequences=seqs,
                      train_stride=cfg.dsert.train_stride, val_stride=cfg.dsert.val_stride,
                      train_eval_stride=None if te_stride is None else int(te_stride),
-                     empty_ratio=cfg.data.empty_ratio, seed=cfg.seed,
+                     empty_ratio=cfg.data.empty_ratio, seed=cfg.seed, merge_bike=bool(cfg.dsert.merge_bike),
                      augment=DetectionAugment.from_config(_container(cfg.data.augment), cfg.modality))
     if smoke:
         train = DsertDetectionDataModule(**dm_kwargs).load_split("train")
@@ -166,18 +192,28 @@ def main(cfg: DictConfig) -> None:
         dm_kwargs.update(flip_p=0.0, augment=None, train_image_ids=ids, val_split="train", val_image_ids=ids)
     dm = DsertDetectionDataModule(**dm_kwargs)
     dm.setup("fit")
-    class_names = DSERT_CLASS_NAMES
+    class_names = dsert_class_names(cfg)
     assert dm.train_set.split.class_names == class_names, (dm.train_set.split.class_names, class_names)
     optim = _container(cfg.optim)
     if smoke:
         optim["lr_drop_epoch"] = None
     model = DetectorModule(detector=_container(cfg.detector), encoder=_container(cfg.encoder), optim=optim,
                            val_gt=dm.val_gt, class_names=list(class_names),
-                           label_to_category_id=dict(DSERT_LABEL_TO_CATEGORY_ID),
+                           label_to_category_id=dm.label_to_category_id,
                            val_variants=dm.val_variants, extra_eval=dm.extra_eval(),
                            val_subsets=dm.val_subsets, val_negatives=dm.val_negatives,
                            fp_thresholds=list(cfg.dsert.fp_thresholds))
     model.metrics_dir = run_dir / "val_metrics"
+    pretrained = None
+    if cfg.pretrained.name is not None:  # a SLURM requeue then restores its own checkpoint over it
+        from irwm.detection.pretrained import init_from_frozen
+        from irwm.features.encoder import encoder_tag
+
+        pretrained = init_from_frozen(model.detector, cfg.pretrained.name, list(cfg.pretrained.class_map),
+                                      encoder_tag=encoder_tag(policy, cfg.encoder.kind))
+        print(f"[train_dsert] head initialised from {cfg.pretrained.name}: {pretrained['copied']} copied, "
+              f"{pretrained['class_mapped']} class-mapped, {pretrained['query_sliced']} query-sliced, "
+              f"{pretrained['n_dropped']} dropped", flush=True)
 
     logger = make_wandb_logger(cfg, save_dir=run_dir)
     counts = {"n_train_frames": dm.train_epoch_size, "n_train_positive": dm.n_positive,
@@ -220,6 +256,7 @@ def main(cfg: DictConfig) -> None:
     common = {"name": cfg.name, "dataset": cfg.dataset, "modality": cfg.modality, "arch": model.arch,
               "encoder_kind": cfg.encoder.get("kind"), "policy": policy, "image_size": list(model.image_size),
               "msda": msda, "class_names": list(class_names), "sequences": list(seqs) if seqs else None,
+              "merge_bike": bool(cfg.dsert.merge_bike), "pretrained": pretrained,
               "split_set": SPLIT_SET, "fov": cfg.dsert.fov, "frame_size": list(cfg.dsert.frame_size),
               "train_stride": int(cfg.dsert.train_stride), **counts, "fit_wall_s": fit_s,
               "augment": _container(cfg.data.augment) if dm.augment is not None else None,

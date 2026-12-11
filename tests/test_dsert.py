@@ -25,6 +25,7 @@ from irwm.data.detection import DsertDetectionDataModule, FlirDetectionDataset
 from irwm.data.dsert import (
     COMMON_FOV_CROP,
     DSERT_CLASS_NAMES,
+    DSERT_MERGED_CLASS_NAMES,
     FRAME_SIZE,
     NATIVE_SIZE,
     DsertSplit,
@@ -262,6 +263,35 @@ def test_coco_gt_round_trip(dsert):
                                            for i in [r.image_id for r in sp.records if r.sequence == s][::2])
 
 
+def test_merge_bike(dsert):
+    """merge_bike (2026-12-11): bike boxes become pedestrian boxes; 2 classes everywhere downstream."""
+    from irwm.detection.coco_val import coco_map
+
+    root, doc = dsert
+    full = DsertSplit.load("thermal", "train", root, split_set=doc)
+    merged = DsertSplit.load("thermal", "train", root, split_set=doc, merge_bike=True)
+    assert merged.class_names == DSERT_MERGED_CLASS_NAMES and full.class_names == DSERT_CLASS_NAMES
+    assert merged.label_to_category_id == {0: 1, 1: 2}
+    for a, b in zip(full.records, merged.records):  # same boxes and objects, only bike -> pedestrian
+        np.testing.assert_array_equal(a.boxes, b.boxes)
+        assert a.object_ids.tolist() == b.object_ids.tolist()
+        assert b.labels.tolist() == [1 if lab == 2 else lab for lab in a.labels.tolist()]
+    assert merged.records[0].labels.tolist() == [0, 1, 0]  # vehicle, bike -> pedestrian, vehicle
+    assert merged.subset([merged.records[0].image_id]).class_names == DSERT_MERGED_CLASS_NAMES
+    gt = merged.to_coco_gt()
+    assert [c["name"] for c in gt["categories"]] == ["vehicle", "pedestrian"]
+    assert {a["category_id"] for a in gt["annotations"]} == {1, 2}
+    dets = [{"image_id": a["image_id"], "category_id": a["category_id"], "bbox": a["bbox"], "score": 0.9}
+            for a in gt["annotations"]]
+    m = coco_map(gt, dets, class_names=DSERT_MERGED_CLASS_NAMES)
+    assert m["AP_pedestrian"] == pytest.approx(1.0) and "AP_bike" not in m
+    dm = DsertDetectionDataModule(modality="rgb", root=root, split_set=doc, batch_size=1, merge_bike=True)
+    dm.setup()
+    assert dm.class_names == DSERT_MERGED_CLASS_NAMES and dm.label_to_category_id == {0: 1, 1: 2}
+    assert dm.train_set.split.class_names == DSERT_MERGED_CLASS_NAMES
+    assert [c["name"] for c in dm.val_gt["categories"]] == ["vehicle", "pedestrian"]
+
+
 def test_image_dataset_crop_and_resize(dsert):
     root, doc = dsert
     th = DsertSplit.load("thermal", "train", root, split_set=doc)
@@ -308,15 +338,16 @@ def test_data_module(dsert):
         DsertDetectionDataModule(modality="rgb", fov="wide")
 
 
-def test_validate_three_classes(dsert, tmp_path):
-    """A real CPU ``Trainer.validate`` of a reduced DINO head (stub encoder) on the DSERT data module."""
+@pytest.mark.parametrize("merge_bike", [False, True])
+def test_validate_three_classes(dsert, tmp_path, merge_bike):
+    """A real CPU ``Trainer.validate`` of a reduced DINO head (stub encoder) on the DSERT data module
+    (3 classes, or 2 with ``merge_bike``)."""
     import lightning as L
     import torch
     import torch.nn.functional as F
     from lightning.pytorch.loggers import CSVLogger
     from torch import nn
 
-    from irwm.data.dsert import DSERT_LABEL_TO_CATEGORY_ID
     from irwm.detection.detrex_adapter import select_msda
     from irwm.detection.lightning import DetectorModule
 
@@ -334,18 +365,19 @@ def test_validate_three_classes(dsert, tmp_path):
     select_msda("auto")
     root, doc = dsert
     dm = DsertDetectionDataModule(modality="rgb", root=root, split_set=doc, batch_size=2, empty_ratio="all",
-                                  train_eval_stride=1)
+                                  train_eval_stride=1, merge_bike=merge_bike)
     dm.setup()
+    names = DSERT_MERGED_CLASS_NAMES if merge_bike else DSERT_CLASS_NAMES
     reduced = {"num_queries": 100, "dn_number": 10, "transformer.encoder.num_layers": 1,
                "transformer.decoder.num_layers": 2}
-    m = DetectorModule(detector={"in_channels": 1152, "in_proj": None, "stem_dim": 768, "num_classes": 3,
+    m = DetectorModule(detector={"in_channels": 1152, "in_proj": None, "stem_dim": 768, "num_classes": len(names),
                                  "overrides": reduced},
                        encoder={"policy": "native", "kind": "dinopca", "precision": "fp16",
                                 "hub_version": "dinof_release", "attention": "sdpa"},
                        optim={"lr": 1e-4, "betas": [0.9, 0.999], "weight_decay": 1e-4, "backbone_lr_factor": 1.0,
                               "lr_drop_epoch": 15},
-                       encoder_module=StubEncoder(), val_gt=dm.val_gt, class_names=list(DSERT_CLASS_NAMES),
-                       label_to_category_id=dict(DSERT_LABEL_TO_CATEGORY_ID), val_variants=dm.val_variants,
+                       encoder_module=StubEncoder(), val_gt=dm.val_gt, class_names=list(names),
+                       label_to_category_id=dm.label_to_category_id, val_variants=dm.val_variants,
                        extra_eval=dm.extra_eval(), val_subsets=dm.val_subsets, val_negatives=dm.val_negatives)
     m.detector.detr.select_box_nums_for_evaluation = 100
     m.metrics_dir = tmp_path / "val_metrics"
@@ -354,8 +386,9 @@ def test_validate_three_classes(dsert, tmp_path):
     trainer.validate(m, datamodule=dm)
     keys = set(trainer.callback_metrics)
     for prefix in ("val", "train_eval"):
-        assert {f"{prefix}/AP", f"{prefix}/AP50", f"{prefix}/AP_vehicle", f"{prefix}/AP_bike",
+        assert {f"{prefix}/AP", f"{prefix}/AP50", f"{prefix}/AP_vehicle", f"{prefix}/AP_pedestrian",
                 f"{prefix}_nonempty/AP"} <= keys, sorted(keys)
+        assert (f"{prefix}/AP_bike" in keys) == (not merge_bike)
     assert {"val_empty/FPPI@0.3"} <= keys
 
 
@@ -406,6 +439,69 @@ class TestConfigs:
         dsert = OmegaConf.load(PROJECT / "conf" / "dsert_regime" / "augreg.yaml")
         assert OmegaConf.to_container(kaist) == OmegaConf.to_container(dsert)  # identical regime
 
+    @pytest.mark.parametrize("variant", ["aug2", "augpt2"])
+    @pytest.mark.parametrize("cam,modality", [("rgb", "rgb"), ("ir", "thermal")])
+    def test_merged_heads(self, irwm_env, variant, cam, modality):
+        head = f"dsert_dinopca_{variant}_{cam}"
+        cfg = _compose([f"dsert={head}"])
+        entry = _entry()
+        entry.check_config(cfg)
+        assert cfg.name == head and cfg.modality == modality
+        assert cfg.dsert.merge_bike and cfg.detector.num_classes == 2
+        assert entry.dsert_class_names(cfg) == DSERT_MERGED_CLASS_NAMES
+        assert cfg.data.augment.enabled and cfg.optim.weight_decay == 0.05 and cfg.detector.overrides.num_queries == 300
+        assert cfg.trainer.max_epochs == 20 and cfg.optim.lr_drop_epoch == 15
+        if variant == "augpt2":
+            assert cfg.pretrained.name == f"det_{cam}" and list(cfg.pretrained.class_map) == [2, 0]
+        else:
+            assert cfg.pretrained.name is None
+
+    def test_bad_merged_config(self, irwm_env):
+        check = _entry().check_config
+        with pytest.raises(ValueError, match="num_classes"):
+            check(_compose(["dsert=dsert_dinopca_aug2_ir", "detector.num_classes=3"]))
+        with pytest.raises(ValueError, match="num_classes"):
+            check(_compose(["dsert=dsert_dinopca_aug_ir", "dsert.merge_bike=true"]))
+        with pytest.raises(ValueError, match="is a rgb head"):
+            check(_compose(["dsert=dsert_dinopca_augpt2_ir", "pretrained.name=det_rgb"]))
+        with pytest.raises(ValueError, match="another dataset"):
+            check(_compose(["dsert=dsert_dinopca_augpt2_ir", "pretrained.name=dsert_dinopca_ir"]))
+        with pytest.raises(ValueError, match="class_map needs 2"):
+            check(_compose(["dsert=dsert_dinopca_augpt2_ir", "pretrained.class_map=[2,0,1]"]))
+        check(_compose(["dsert=dsert_dinopca_aug_ir", "pretrained.name=det_ir", "pretrained.class_map=[2,0,1]"]))
+
+    def test_flir_init_into_merged_head(self, irwm_env):
+        """det_ir (6 FLIR classes, full F7 head) -> the merged augreg head: car -> vehicle, person -> pedestrian."""
+        import hashlib
+
+        import torch
+
+        from irwm.detection.detector import DINODetector
+        from irwm.detection.frozen import frozen_dir
+        from irwm.detection.pretrained import init_from_frozen
+        from irwm.features.encoder import encoder_tag
+
+        cfg = _compose(["dsert=dsert_dinopca_augpt2_ir"])
+        torch.manual_seed(0)
+        src = DINODetector(num_classes=6)
+        out = frozen_dir("det_ir")
+        out.mkdir(parents=True)
+        torch.save(src.state_dict(), out / "head.pt")
+        tag = encoder_tag(cfg.encoder.policy, cfg.encoder.kind)
+        (out / "meta.json").write_text(json.dumps({
+            "name": "det_ir", "modality": "thermal", "dataset": "flir_v2", "epoch": 34,
+            "detector": {"in_channels": 1152, "stem_dim": 768, "num_classes": 6, "overrides": {}},
+            "encoder": {"policy": "native", "encoder_tag": tag},
+            "head_sha256": hashlib.sha256((out / "head.pt").read_bytes()).hexdigest()}))
+        det = DINODetector(num_classes=cfg.detector.num_classes, in_channels=cfg.detector.in_channels,
+                           overrides=_entry()._container(cfg.detector.overrides))
+        rep = init_from_frozen(det, cfg.pretrained.name, list(cfg.pretrained.class_map), encoder_tag=tag)
+        s, d = src.state_dict(), det.state_dict()
+        assert rep["class_mapped"] > 0 and rep["query_sliced"] == 1 and rep["n_dropped"] > 0
+        assert torch.equal(d["detr.label_enc.weight"][0], s["detr.label_enc.weight"][2])  # vehicle <- car
+        assert torch.equal(d["detr.label_enc.weight"][1], s["detr.label_enc.weight"][0])  # pedestrian <- person
+        assert torch.equal(d["detr.class_embed.6.bias"], s["detr.class_embed.6.bias"][[2, 0]])
+
     def test_bad_config(self, irwm_env):
         check = _entry().check_config
         with pytest.raises(ValueError, match="num_classes"):
@@ -433,6 +529,8 @@ class TestConfigs:
         assert frozen_dir("dsert_dinopca_rgb").name == "dsert_dinopca_rgb"
         assert FROZEN_DATASET["dsert_dinopca_aug_ir"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_ir"] == "thermal"
         assert FROZEN_DATASET["dsert_dinopca_aug_rgb"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_rgb"] == "rgb"
+        for v in ("aug2", "augpt2"):
+            assert FROZEN_DATASET[f"dsert_dinopca_{v}_rgb"] == "dsert" and FROZEN_MODALITY[f"dsert_dinopca_{v}_ir"] == "thermal"
 
 
 class TestLauncher:
@@ -467,6 +565,36 @@ class TestLauncher:
                              env={**os.environ}, check=True).stdout
         lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
         assert len(lines) == 1 and "dsert=dsert_dinopca_aug_ir" in lines[0] and "seed=1" in lines[0]
+
+    @pytest.mark.parametrize("args,want", [
+        (["--merged"], ["aug2_rgb", "aug2_ir", "augpt2_rgb", "augpt2_ir"]),
+        (["--merged", "--init", "scratch"], ["aug2_rgb", "aug2_ir"]),
+        (["--merged", "--init", "pretrained", "--only", "ir"], ["augpt2_ir"])])
+    def test_merged_wrapper(self, tmp_path, args, want):
+        env = {**os.environ, "IRWM_CKPT_ROOT": str(tmp_path)}  # no detection/ dir: the head check is skipped
+        out = subprocess.run(["bash", "slurm/train_dsert_augreg.sh", "ctcomp3", "--dry-run", *args], cwd=REPO,
+                             capture_output=True, text=True, env=env, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert [ln.split()[1] for ln in lines] == [f"dsert_dinopca_{h}" for h in want]
+        for h, ln in zip(want, lines):
+            assert f"dsert=dsert_dinopca_{h}" in ln
+            assert f"IRWM_STAGE_DSERT_MODALITIES={'rgb' if h.endswith('rgb') else 'thermal'}" in ln
+
+    def test_merged_needs_flir_head(self, tmp_path):
+        (tmp_path / "detection" / "frozen" / "det_rgb").mkdir(parents=True)
+        (tmp_path / "detection" / "frozen" / "det_rgb" / "head.pt").write_bytes(b"x")
+        env = {**os.environ, "IRWM_CKPT_ROOT": str(tmp_path)}
+        res = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "augpt2"], cwd=REPO,
+                             capture_output=True, text=True, env=env)
+        assert res.returncode == 1 and "det_ir/head.pt (missing)" in res.stderr
+        ok = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "augpt2_rgb"],
+                            cwd=REPO, capture_output=True, text=True, env=env)
+        assert ok.returncode == 0, ok.stderr
+
+    def test_init_needs_merged(self):
+        res = subprocess.run(["bash", "slurm/train_dsert_augreg.sh", "ctcomp3", "--dry-run", "--init", "scratch"],
+                             cwd=REPO, capture_output=True, text=True, env={**os.environ})
+        assert res.returncode == 2 and "--init needs --merged" in res.stderr
 
     def test_unknown_head(self):
         res = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "dsert_mae_ir"],

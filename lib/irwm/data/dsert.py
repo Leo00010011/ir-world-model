@@ -77,6 +77,10 @@ FovMode = Literal["common", "full"]
 DSERT_CLASS_NAMES: tuple[str, ...] = ("vehicle", "pedestrian", "bike")
 DSERT_NUM_CLASSES: int = len(DSERT_CLASS_NAMES)
 DSERT_LABEL_TO_CATEGORY_ID: dict[int, int] = {k: k + 1 for k in range(DSERT_NUM_CLASSES)}
+# merge_bike=True (2026-12-11): a bike box holds the rider (no separate pedestrian box, IoU 0 with every pedestrian
+# box), and bike has 12 train / 3 val / 5 test tracks, so it is trained and scored as pedestrian (cf. KAIST's
+# merge_cyclist). Vehicle = 0, pedestrian = 1 (bike boxes included).
+DSERT_MERGED_CLASS_NAMES: tuple[str, ...] = ("vehicle", "pedestrian")
 SOURCE_TO_LABEL: dict[str, int] = {"Vehicle": 0, "Pedestrian": 1, "Bike": 2}
 
 DsertSplitName = Literal["train", "val", "test"]
@@ -374,9 +378,12 @@ class DsertSplit:
 
     def __init__(self, modality: Modality, split: str, root: Path, records: list[DsertRecord], *,
                  fov: FovMode = "common", frame_size: tuple[int, int] = FRAME_SIZE, n_hidden: int = 0,
-                 n_outside_fov: int = 0) -> None:
+                 n_outside_fov: int = 0, class_names: tuple[str, ...] = DSERT_CLASS_NAMES) -> None:
         if modality not in get_args(Modality):
             raise ValueError(f"Unknown modality {modality!r}; expected one of {list(get_args(Modality))}")
+        if tuple(class_names) not in (DSERT_CLASS_NAMES, DSERT_MERGED_CLASS_NAMES):
+            raise ValueError(f"class_names must be {DSERT_CLASS_NAMES} or {DSERT_MERGED_CLASS_NAMES}, got {class_names}")
+        self.class_names = tuple(class_names)
         self.modality = modality
         self.split = split
         self.root = root
@@ -392,8 +399,11 @@ class DsertSplit:
     @classmethod
     def load(cls, modality: Modality, split: DsertSplitName, root: Path | None = None, *, fov: FovMode = "common",
              frame_size: tuple[int, int] = FRAME_SIZE, split_set: Mapping | None = None,
-             sequences: Iterable[str] | None = None) -> DsertSplit:
-        """Every labelled frame of the sequences of ``split`` (``sequences`` restricts them). No image I/O."""
+             sequences: Iterable[str] | None = None, merge_bike: bool = False) -> DsertSplit:
+        """Every labelled frame of the sequences of ``split`` (``sequences`` restricts them). No image I/O.
+
+        ``merge_bike=True``: bike boxes become pedestrian boxes (label 1); classes ``DSERT_MERGED_CLASS_NAMES``.
+        """
         if modality not in get_args(Modality):
             raise ValueError(f"Unknown modality {modality!r}; expected one of {list(get_args(Modality))}")
         if split not in get_args(DsertSplitName):
@@ -440,7 +450,7 @@ class DsertSplit:
                 records.append(DsertRecord(
                     image_id=image_id, file_name=file_name, path=(root / file_name).resolve(),
                     width=int(size[0]), height=int(size[1]), boxes=boxes[idx],
-                    labels=np.array([SOURCE_TO_LABEL[names[k]] for k in idx], dtype=np.int64),
+                    labels=np.array([_label(names[k], merge_bike) for k in idx], dtype=np.int64),
                     ann_ids=image_id * _MAX_OBJECTS + idx.astype(np.int64),
                     object_ids=np.asarray(a["obj_ids"], dtype=np.int64)[idx],
                     distances=np.hypot(loc[idx, 0], loc[idx, 1]).astype(np.float32),
@@ -449,12 +459,13 @@ class DsertSplit:
                     time_stamp_ns=int(f["time_stamp"]), crop_box=crop, native_size=NATIVE_SIZE[modality]))
         records.sort(key=lambda r: r.image_id)
         return cls(modality, split, root, records, fov=fov, frame_size=frame_size, n_hidden=n_hidden,
-                   n_outside_fov=n_outside)
+                   n_outside_fov=n_outside,
+                   class_names=DSERT_MERGED_CLASS_NAMES if merge_bike else DSERT_CLASS_NAMES)
 
     @property
     def label_to_category_id(self) -> dict[int, int]:
-        """Label → COCO category id: ``{0: 1, 1: 2, 2: 3}``."""
-        return dict(DSERT_LABEL_TO_CATEGORY_ID)
+        """Label → COCO category id: ``{0: 1, 1: 2, 2: 3}`` (``{0: 1, 1: 2}`` with ``merge_bike``)."""
+        return {k: k + 1 for k in range(len(self.class_names))}
 
     def __len__(self) -> int:
         return len(self.records)
@@ -482,14 +493,14 @@ class DsertSplit:
         wanted = {self.by_image_id(int(i)).image_id for i in image_ids}
         return DsertSplit(self.modality, self.split, self.root, [r for r in self.records if r.image_id in wanted],
                           fov=self.fov, frame_size=self.frame_size, n_hidden=self.n_hidden,
-                          n_outside_fov=self.n_outside_fov)
+                          n_outside_fov=self.n_outside_fov, class_names=self.class_names)
 
     def image_dataset(self, transform: Callable[[np.ndarray], Any] | None = None) -> DsertImageDataset:
         """``DsertImageDataset(self, transform)``: the pixel reader for this split."""
         return DsertImageDataset(self, transform)
 
     def to_coco_gt(self, area: Literal["normalised", "native"] = "normalised") -> dict:
-        """COCO ground truth over vehicle / pedestrian / bike (ids 1..3), no crowd. JSON-serialisable.
+        """COCO ground truth over ``class_names`` (vehicle / pedestrian / bike = ids 1..3), no crowd. JSON-serialisable.
 
         ``normalised`` areas are rescaled to a 640×512 frame from the **record's frame** (TechStack §3.4): under
         ``fov="common"`` both cameras' frames cover the same scene, so their size buckets hold the same objects.
@@ -497,18 +508,25 @@ class DsertSplit:
         if area not in ("normalised", "native"):
             raise ValueError(f"Unknown area {area!r}; expected 'normalised' or 'native'")
         images, annotations = [], []
+        label_to_cat = self.label_to_category_id
         for r in self.records:
             images.append({"id": int(r.image_id), "file_name": r.file_name,
                            "width": int(r.width), "height": int(r.height)})
             for b, lab, aid in zip(r.boxes, r.labels, r.ann_ids):
                 bw, bh = float(b[2]), float(b[3])
                 annotations.append({"id": int(aid), "image_id": int(r.image_id),
-                                    "category_id": DSERT_LABEL_TO_CATEGORY_ID[int(lab)],
+                                    "category_id": label_to_cat[int(lab)],
                                     "bbox": [float(v) for v in b],
                                     "area": normalised_area(bw, bh, r.width, r.height) if area == "normalised"
                                     else bw * bh, "iscrowd": 0})
-        categories = [{"id": DSERT_LABEL_TO_CATEGORY_ID[k], "name": n} for k, n in enumerate(DSERT_CLASS_NAMES)]
+        categories = [{"id": label_to_cat[k], "name": n} for k, n in enumerate(self.class_names)]
         return {"images": images, "annotations": annotations, "categories": categories}
+
+
+def _label(name: str, merge_bike: bool) -> int:
+    """The training label of a DSERT class name; with ``merge_bike`` bike (2) becomes pedestrian (1)."""
+    lab = SOURCE_TO_LABEL[name]
+    return 1 if merge_bike and lab == 2 else lab
 
 
 def train_eval_ids(split: DsertSplit, stride: int) -> list[int]:

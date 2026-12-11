@@ -2,12 +2,14 @@
 # Submit the DSERT-RoLL detector trainings (2026-12-10): dsert_dinopca_rgb (left RGB) and dsert_dinopca_ir
 # (left thermal), vehicle / pedestrian / bike, common field of view, KAIST baseline recipe. Each head is its OWN
 # SLURM job, no dependency. 2026-12-11: dsert_dinopca_aug_<rgb|ir>, the same with the KAIST augreg regime
-# (augmentation, wd 0.05, dropout 0.1, 3 encoder layers, 300 queries; conf/dsert_regime/augreg.yaml).
+# (augmentation, wd 0.05, dropout 0.1, 3 encoder layers, 300 queries; conf/dsert_regime/augreg.yaml), and the
+# bike-merged 2-class readers dsert_dinopca_aug2_<rgb|ir> (scratch) / dsert_dinopca_augpt2_<rgb|ir> (from det_rgb/det_ir).
 #
 #   slurm/train_dsert.sh <site> [--smoke] [--heads h1,h2] [--dry-run] [-- hydra overrides...]
 #
-#   --heads    comma list of dsert_dinopca[_aug]_<rgb|ir>, or the aliases rgb, ir (baseline), aug (both augreg
-#              heads), aug_rgb, aug_ir. Default: both baseline heads.
+#   --heads    comma list of dsert_dinopca[_aug|_aug2|_augpt2]_<rgb|ir>, or the aliases rgb, ir (baseline),
+#              aug, aug2, augpt2 (both cameras of that variant), <variant>_<rgb|ir>, merged (aug2 + augpt2).
+#              Default: both baseline heads.
 #   --smoke    pipeline check: 32 frames, 60 steps, val on the same frames (smoke.enabled=true), 45 min.
 #   --dry-run  print the exact sbatch command of every head and submit nothing.
 #   after --   extra Hydra overrides passed to every job (e.g. -- seed=1 dsert.train_stride=2).
@@ -26,7 +28,7 @@
 # Prints one "<head> <job id>" line per job at the end.
 set -euo pipefail
 
-usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [[ $# -ge 1 && "$1" != -* ]] || usage
 site="$1"; shift
@@ -46,14 +48,16 @@ done
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-ALL_HEADS=(dsert_dinopca_rgb dsert_dinopca_ir dsert_dinopca_aug_rgb dsert_dinopca_aug_ir)
+ALL_HEADS=(dsert_dinopca_rgb dsert_dinopca_ir dsert_dinopca_aug_rgb dsert_dinopca_aug_ir
+           dsert_dinopca_aug2_rgb dsert_dinopca_aug2_ir dsert_dinopca_augpt2_rgb dsert_dinopca_augpt2_ir)
 heads=()
 IFS=',' read -ra req <<< "${heads_arg}"
 for h in "${req[@]}"; do
     case "${h}" in
         all) heads+=(dsert_dinopca_rgb dsert_dinopca_ir) ;;
-        rgb|ir|aug_rgb|aug_ir) heads+=("dsert_dinopca_${h}") ;;
-        aug) heads+=(dsert_dinopca_aug_rgb dsert_dinopca_aug_ir) ;;
+        rgb|ir|aug_rgb|aug_ir|aug2_rgb|aug2_ir|augpt2_rgb|augpt2_ir) heads+=("dsert_dinopca_${h}") ;;
+        aug|aug2|augpt2) heads+=("dsert_dinopca_${h}_rgb" "dsert_dinopca_${h}_ir") ;;
+        merged) heads+=(dsert_dinopca_aug2_rgb dsert_dinopca_aug2_ir dsert_dinopca_augpt2_rgb dsert_dinopca_augpt2_ir) ;;
         *) heads+=("${h}") ;;
     esac
 done
@@ -61,6 +65,19 @@ for h in "${heads[@]}"; do
     [[ " ${ALL_HEADS[*]} " == *" ${h} "* ]] || { echo "unknown head: ${h} (known: ${ALL_HEADS[*]})" >&2; exit 2; }
 done
 mapfile -t heads < <(printf '%s\n' "${heads[@]}" | awk '!seen[$0]++')
+
+# FLIR-initialised heads read det_rgb / det_ir from the checkpoint root (only checkable where it is mounted).
+ckpt_root="${IRWM_CKPT_ROOT:-}"
+if [[ -z "${ckpt_root}" && -f .env ]]; then
+    ckpt_root="$(sed -n 's/^IRWM_CKPT_ROOT=//p' .env | tail -1)"; ckpt_root="${ckpt_root/#\~/${HOME}}"
+fi
+for h in "${heads[@]}"; do
+    [[ "${h}" == dsert_dinopca_augpt2_* ]] || continue
+    src="det_${h##*_}"
+    if [[ -n "${ckpt_root}" && -d "${ckpt_root}/detection" && ! -f "${ckpt_root}/detection/frozen/${src}/head.pt" ]]; then
+        echo "[train_dsert] ${h} needs ${ckpt_root}/detection/frozen/${src}/head.pt (missing)" >&2; exit 1
+    fi
+done
 
 export IRWM_STAGE_DATA=1
 export IRWM_STAGE_DATASETS="dsert-roll"

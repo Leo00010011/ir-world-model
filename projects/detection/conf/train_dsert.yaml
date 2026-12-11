@@ -27,6 +27,12 @@
 #   dsert_dinopca_aug_<rgb|ir>    dsert_regime=augreg: data.augment on, wd 0.05, dropout 0.1, 3 encoder
 #                                 layers, 300 queries; from scratch, same schedule
 #   Launch both: bash slurm/train_dsert.sh ctcomp3 --heads aug   (or slurm/train_dsert_augreg.sh ctcomp3)
+# Readers for the world-model check (2026-12-11): bike merged into pedestrian (dsert.merge_bike; a bike box holds its
+# rider, and bike has 12 train / 3 val / 5 test tracks), 2-class head (vehicle, pedestrian), augreg regime:
+#   dsert_dinopca_aug2_<rgb|ir>    from scratch
+#   dsert_dinopca_augpt2_<rgb|ir>  head initialised from the FLIR v2 head of the same camera (det_rgb / det_ir;
+#                                  car -> vehicle, person -> pedestrian), for more diverse readers
+#   Launch all four: bash slurm/train_dsert_augreg.sh ctcomp3 --merged
 defaults:
   - irwm_base
   - _self_
@@ -51,6 +57,7 @@ dsert:
   train_eval_stride: 10    # train-set metrics: 1 in 10 frames per sequence (~1 s) = ~1.4k frames; null = off
   fp_thresholds: [0.3, 0.5]  # score thresholds of the empty-frame metrics (FPPI@t, frac_fp@t)
   sequences: null          # null = every sequence; a list ("Weather/YYYY_MM_DD_hh_mm_ss") restricts every split
+  merge_bike: false        # true (2026-12-11): bike boxes are pedestrian boxes -> 2 classes; needs detector.num_classes 2
 
 data:
   batch_size: 16
@@ -63,6 +70,11 @@ data:
     min_visible: 0.25      # a box is kept if >= 25 % of its scaled area stays in the frame
     rgb: {brightness: 0.3, contrast: 0.3, saturation: 0.3, hue: 0.02}
     thermal: {brightness: 0.2, contrast: 0.3, gamma: [0.7, 1.4]}
+
+pretrained:                # initial head weights (irwm.detection.pretrained); null = from scratch
+  name: null               # a frozen head of another dataset, same camera: det_rgb / det_ir (FLIR v2)
+  class_map: [2, 0]        # DSERT class k <- source class class_map[k]; FLIR v2: person = 0, bike = 1, car = 2
+                           # (merged head: vehicle <- car, pedestrian <- person; 3-class head: [2, 0, 1])
 
 optim:                     # F8 AdamW (detrex common/optim.py)
   lr: 1.0e-4
@@ -84,7 +96,7 @@ encoder:
   attention: sdpa          # the encoder of det_rgb / det_ir (TechStack §3.2)
 
 detector:
-  num_classes: 3           # irwm.data.dsert.DSERT_NUM_CLASSES: vehicle, pedestrian, bike
+  num_classes: 3           # irwm.data.dsert.DSERT_NUM_CLASSES: vehicle, pedestrian, bike (2 with dsert.merge_bike)
 
 export:                    # after a COMPLETE (non-smoke) fit, rank 0 exports best-eNNN.ckpt as the frozen head
   enabled: true            # $IRWM_CKPT_ROOT/detection/frozen/<name>/

@@ -494,13 +494,14 @@ class DsertDetectionDataModule(KaistDetectionDataModule):
     the region both see and resamples it to ``frame_size``; ``fov="full"`` keeps native frames.
     ``train_stride`` keeps 1 labelled frame in ``train_stride`` per sequence for training (10 Hz frames are near
     duplicates); 1 = every frame. ``sequences`` restricts every split. No ignore regions, no occlusion levels.
-    GT categories are ``{1: vehicle, 2: pedestrian, 3: bike}``.
+    GT categories are ``{1: vehicle, 2: pedestrian, 3: bike}``; with ``merge_bike`` (2026-12-11) bike boxes are
+    pedestrian boxes and the categories are ``{1: vehicle, 2: pedestrian}``.
     """
 
     def __init__(self, *, root=None, fov: str = "common", frame_size: Sequence[int] | None = None,
                  split_set: dict | None = None, sequences: Sequence[str] | None = None, train_stride: int = 1,
                  val_stride: int = 1, train_eval_stride: int | None = None, empty_ratio: EmptyRatio = 0.25,
-                 seed: int = 0, augment: Callable | None = None, **kwargs) -> None:
+                 seed: int = 0, augment: Callable | None = None, merge_bike: bool = False, **kwargs) -> None:
         from irwm.data.dsert import FRAME_SIZE
 
         super().__init__(root=root, val_stride=val_stride, train_eval_stride=train_eval_stride,
@@ -514,18 +515,17 @@ class DsertDetectionDataModule(KaistDetectionDataModule):
         self.split_set = split_set
         self.sequences = None if sequences is None else tuple(sequences)
         self.train_stride = int(train_stride)
+        self.merge_bike = bool(merge_bike)
 
     @property
     def class_names(self) -> tuple[str, ...]:
-        from irwm.data.dsert import DSERT_CLASS_NAMES
+        from irwm.data.dsert import DSERT_CLASS_NAMES, DSERT_MERGED_CLASS_NAMES
 
-        return DSERT_CLASS_NAMES
+        return DSERT_MERGED_CLASS_NAMES if self.merge_bike else DSERT_CLASS_NAMES
 
     @property
     def label_to_category_id(self) -> dict[int, int]:
-        from irwm.data.dsert import DSERT_LABEL_TO_CATEGORY_ID
-
-        return dict(DSERT_LABEL_TO_CATEGORY_ID)
+        return {k: k + 1 for k in range(len(self.class_names))}
 
     def load_split(self, split: str):
         """``DsertSplit.load`` of ``split`` with this module's root, fov, frame size, split set and sequences."""
@@ -540,7 +540,7 @@ class DsertDetectionDataModule(KaistDetectionDataModule):
                 doc = load_split_set()
             seqs = [s for s in self.sequences if s in set(doc["splits"][split])]
         return DsertSplit.load(self.modality, split, self.root, fov=self.fov, frame_size=self.frame_size,
-                               split_set=self.split_set, sequences=seqs)
+                               split_set=self.split_set, sequences=seqs, merge_bike=self.merge_bike)
 
     def setup(self, stage: str | None = None) -> None:
         if self.train_set is not None:
