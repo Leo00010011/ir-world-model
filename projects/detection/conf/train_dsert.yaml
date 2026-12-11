@@ -23,10 +23,15 @@
 #     train_eval/*  a fixed train subset, every `dsert.train_eval_stride`-th frame per sequence, no flip
 #   and per frame subset: <set>_nonempty/* (AP) and <set>_empty/* (FPPI@t, frac_fp@t).
 #   The best val/AP checkpoint is kept (+ last.ckpt) and exported as the frozen head.
+# Variant (2026-12-11), against the early overfitting of the baseline heads, = KAIST's reference recipe:
+#   dsert_dinopca_aug_<rgb|ir>    dsert_regime=augreg: data.augment on, wd 0.05, dropout 0.1, 3 encoder
+#                                 layers, 300 queries; from scratch, same schedule
+#   Launch both: bash slurm/train_dsert.sh ctcomp3 --heads aug   (or slurm/train_dsert_augreg.sh ctcomp3)
 defaults:
   - irwm_base
   - _self_
-  - dsert: ???             # dsert_dinopca_<rgb|ir>; it overrides the values below
+  - dsert_regime: baseline # baseline (KAIST 2026-11-27 recipe) | augreg; the head files pick it
+  - dsert: ???             # dsert_dinopca[_aug]_<rgb|ir>; it overrides the values below
 
 hydra:
   searchpath:
@@ -52,10 +57,10 @@ data:
   num_workers: ${cluster.num_workers}
   flip_p: 0.5
   empty_ratio: 0.25        # empty frames per epoch / positive frames; 0 = drop them, all = keep every one
-  augment:                 # train frames only (irwm.data.augment); off in the baseline recipe
-    enabled: false
-    scale_range: [0.8, 1.5]
-    min_visible: 0.25
+  augment:                 # train frames only, after the flip (irwm.data.augment); val is never augmented
+    enabled: false         # dsert_regime=augreg turns it on
+    scale_range: [0.8, 1.5]  # resize factor of the 560x448 input: >1 zoom in + random crop, <1 zoom out + pad
+    min_visible: 0.25      # a box is kept if >= 25 % of its scaled area stays in the frame
     rgb: {brightness: 0.3, contrast: 0.3, saturation: 0.3, hue: 0.02}
     thermal: {brightness: 0.2, contrast: 0.3, gamma: [0.7, 1.4]}
 

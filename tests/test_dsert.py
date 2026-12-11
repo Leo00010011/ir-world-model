@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 from PIL import Image
 
 from irwm.data.detection import DsertDetectionDataModule, FlirDetectionDataset
@@ -386,6 +387,24 @@ class TestConfigs:
         assert cfg.encoder.kind == "dinopca" and cfg.encoder.policy == "native" and cfg.encoder.attention == "sdpa"
         assert cfg.dsert.fov == "common" and list(cfg.dsert.frame_size) == list(FRAME_SIZE)
         assert cfg.dsert.train_stride == 1 and cfg.dsert.val_stride == 1 and cfg.dsert.sequences is None
+        assert not cfg.detector.get("overrides")  # the baseline keeps the full F7 head
+
+    @pytest.mark.parametrize("head,modality", [("dsert_dinopca_aug_rgb", "rgb"), ("dsert_dinopca_aug_ir", "thermal")])
+    def test_augreg_heads(self, irwm_env, head, modality):
+        cfg = _compose([f"dsert={head}"])
+        _entry().check_config(cfg)
+        assert cfg.name == head and cfg.modality == modality and cfg.dataset == "dsert"
+        # the KAIST augreg regime, same schedule as the baseline
+        assert cfg.data.augment.enabled and cfg.optim.weight_decay == 0.05
+        assert cfg.trainer.max_epochs == 20 and cfg.optim.lr_drop_epoch == 15 and cfg.optim.lr == 1e-4
+        ov = cfg.detector.overrides
+        assert ov.num_queries == 300 and ov["transformer.encoder.num_layers"] == 3
+        for k in ("encoder.attn_dropout", "encoder.ffn_dropout", "decoder.attn_dropout", "decoder.ffn_dropout"):
+            assert ov[f"transformer.{k}"] == 0.1
+        assert cfg.detector.num_classes == 3 and cfg.encoder.policy == "native" and cfg.dsert.fov == "common"
+        kaist = OmegaConf.load(PROJECT / "conf" / "kaist_regime" / "augreg.yaml")
+        dsert = OmegaConf.load(PROJECT / "conf" / "dsert_regime" / "augreg.yaml")
+        assert OmegaConf.to_container(kaist) == OmegaConf.to_container(dsert)  # identical regime
 
     def test_bad_config(self, irwm_env):
         check = _entry().check_config
@@ -412,6 +431,8 @@ class TestConfigs:
         assert FROZEN_DATASET["dsert_dinopca_rgb"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_rgb"] == "rgb"
         assert "dsert" in DATASETS and FROZEN_DATASET["cmht_dinopca_ir"] == "cmht"
         assert frozen_dir("dsert_dinopca_rgb").name == "dsert_dinopca_rgb"
+        assert FROZEN_DATASET["dsert_dinopca_aug_ir"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_ir"] == "thermal"
+        assert FROZEN_DATASET["dsert_dinopca_aug_rgb"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_rgb"] == "rgb"
 
 
 class TestLauncher:
@@ -426,6 +447,26 @@ class TestLauncher:
         for ln in lines:
             assert "IRWM_STAGE_DATA=1" in ln and "IRWM_STAGE_DATASETS=dsert-roll" in ln
             assert "projects/detection/train_dsert.py" in ln and "--time=720" in ln
+
+    @pytest.mark.parametrize("cmd", [["slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "aug"],
+                                     ["slurm/train_dsert_augreg.sh", "ctcomp3", "--dry-run"]])
+    def test_dry_run_augreg(self, cmd):
+        out = subprocess.run(["bash", *cmd], cwd=REPO, capture_output=True, text=True,
+                             env={**os.environ}, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert len(lines) == 2
+        rgb, ir = lines
+        assert "dsert=dsert_dinopca_aug_rgb" in rgb and "IRWM_STAGE_DSERT_MODALITIES=rgb" in rgb
+        assert "dsert=dsert_dinopca_aug_ir" in ir and "IRWM_STAGE_DSERT_MODALITIES=thermal" in ir
+        for ln in lines:
+            assert "IRWM_STAGE_DATASETS=dsert-roll" in ln and "--time=720" in ln
+
+    def test_augreg_wrapper_only_and_overrides(self):
+        out = subprocess.run(["bash", "slurm/train_dsert_augreg.sh", "ctcomp3", "--dry-run", "--only", "ir",
+                              "--", "seed=1"], cwd=REPO, capture_output=True, text=True,
+                             env={**os.environ}, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert len(lines) == 1 and "dsert=dsert_dinopca_aug_ir" in lines[0] and "seed=1" in lines[0]
 
     def test_unknown_head(self):
         res = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "dsert_mae_ir"],

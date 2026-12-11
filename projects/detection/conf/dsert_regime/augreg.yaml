@@ -1,0 +1,18 @@
+# @package _global_
+# Augmentation + stronger regularisation (2026-12-11), the KAIST augreg regime (conf/kaist_regime/augreg.yaml,
+# user 2026-11-30) unchanged. The baseline heads dsert_dinopca_{rgb,ir} overfit from the first validations, as the
+# KAIST baseline heads did (train-subset AP 0.82 vs val 0.21-0.24); on KAIST this regime cut the person train - val
+# gap from ~0.43 to ~0.24 and became the reference recipe (kaist_dinopca_aug_*). Used by dsert_dinopca_aug_*.
+data:
+  augment:
+    enabled: true          # photometric + scale jitter / crop / pad (values: data.augment in train_dsert.yaml)
+optim:
+  weight_decay: 0.05       # was 1e-4 (norm layers stay at 0)
+detector:
+  overrides:               # dotted keys of detrex's dino_vitdet model config
+    num_queries: 300                       # was 900; DSERT frames hold ~2.5 boxes on average
+    transformer.encoder.num_layers: 3      # was 6; the decoder keeps its 6 layers
+    transformer.encoder.attn_dropout: 0.1  # was 0.0 (detrex's DINO default)
+    transformer.encoder.ffn_dropout: 0.1
+    transformer.decoder.attn_dropout: 0.1
+    transformer.decoder.ffn_dropout: 0.1

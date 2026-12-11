@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Submit the DSERT-RoLL detector trainings (2026-12-10): dsert_dinopca_rgb (left RGB) and dsert_dinopca_ir
 # (left thermal), vehicle / pedestrian / bike, common field of view, KAIST baseline recipe. Each head is its OWN
-# SLURM job, no dependency.
+# SLURM job, no dependency. 2026-12-11: dsert_dinopca_aug_<rgb|ir>, the same with the KAIST augreg regime
+# (augmentation, wd 0.05, dropout 0.1, 3 encoder layers, 300 queries; conf/dsert_regime/augreg.yaml).
 #
 #   slurm/train_dsert.sh <site> [--smoke] [--heads h1,h2] [--dry-run] [-- hydra overrides...]
 #
-#   --heads    comma list of dsert_dinopca_<rgb|ir> (or rgb, ir). Default: both.
+#   --heads    comma list of dsert_dinopca[_aug]_<rgb|ir>, or the aliases rgb, ir (baseline), aug (both augreg
+#              heads), aug_rgb, aug_ir. Default: both baseline heads.
 #   --smoke    pipeline check: 32 frames, 60 steps, val on the same frames (smoke.enabled=true), 45 min.
 #   --dry-run  print the exact sbatch command of every head and submit nothing.
 #   after --   extra Hydra overrides passed to every job (e.g. -- seed=1 dsert.train_stride=2).
@@ -24,7 +26,7 @@
 # Prints one "<head> <job id>" line per job at the end.
 set -euo pipefail
 
-usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [[ $# -ge 1 && "$1" != -* ]] || usage
 site="$1"; shift
@@ -44,13 +46,14 @@ done
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-ALL_HEADS=(dsert_dinopca_rgb dsert_dinopca_ir)
+ALL_HEADS=(dsert_dinopca_rgb dsert_dinopca_ir dsert_dinopca_aug_rgb dsert_dinopca_aug_ir)
 heads=()
 IFS=',' read -ra req <<< "${heads_arg}"
 for h in "${req[@]}"; do
     case "${h}" in
-        all) heads+=("${ALL_HEADS[@]}") ;;
-        rgb|ir) heads+=("dsert_dinopca_${h}") ;;
+        all) heads+=(dsert_dinopca_rgb dsert_dinopca_ir) ;;
+        rgb|ir|aug_rgb|aug_ir) heads+=("dsert_dinopca_${h}") ;;
+        aug) heads+=(dsert_dinopca_aug_rgb dsert_dinopca_aug_ir) ;;
         *) heads+=("${h}") ;;
     esac
 done

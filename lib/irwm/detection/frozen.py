@@ -8,7 +8,8 @@ and, for the aligned FLIR v1 backbone ablation (F18, Roadmap Phase 2b),
 initialised from the FLIR v2 heads ``det_rgb`` / ``det_ir``), and their 100-epoch versions (2026-12-01)
 ``kaist_dinopca_aug100_{rgb,ir}`` / ``kaist_dinopca_augpt100_{rgb,ir}`` (lr ×0.1 from epoch 75), and for
 CMHT (2026-12-07; car / van / truck, KAIST baseline recipe) ``cmht_dinopca_{rgb,ir}``, and for DSERT-RoLL
-(2026-12-10; vehicle / pedestrian / bike, common field of view, same recipe) ``dsert_dinopca_{rgb,ir}``. Layout::
+(2026-12-10; vehicle / pedestrian / bike, common field of view, same recipe) ``dsert_dinopca_{rgb,ir}``
+(+ the KAIST augreg variant ``dsert_dinopca_aug_{rgb,ir}``, 2026-12-11). Layout::
 
     $IRWM_CKPT_ROOT/detection/frozen/<name>/
     ├── head.pt     # DINODetector state_dict (keys "detr.*"), fp32 master weights of 16-mixed training
@@ -45,7 +46,7 @@ KAIST_VARIANTS: tuple[str, ...] = ("", "_aug", "_augpt", "_aug100", "_augpt100")
 CMHT_BACKBONES: tuple[str, ...] = ("dinopca",)
 CMHT_VARIANTS: tuple[str, ...] = ("",)  # the 2026-11-27 KAIST baseline recipe (user, 2026-12-07)
 DSERT_BACKBONES: tuple[str, ...] = ("dinopca",)
-DSERT_VARIANTS: tuple[str, ...] = ("",)  # the KAIST baseline recipe on DSERT-RoLL (2026-12-10)
+DSERT_VARIANTS: tuple[str, ...] = ("", "_aug")  # KAIST baseline recipe (2026-12-10), + KAIST augreg (2026-12-11)
 _SUFFIX_MODALITY: dict[str, str] = {"rgb": "rgb", "ir": "thermal"}
 FROZEN_NAMES: tuple[str, ...] = ("det_rgb", "det_ir") + tuple(
     f"aligned_{b}_{m}" for b in ALIGNED_BACKBONES for m in _SUFFIX_MODALITY) + tuple(
