@@ -210,6 +210,12 @@ directory listing.
   22 / 70. So the streams line up to within about one frame (≈ 100 ms), with no CMHT-style shift. Sub-frame offsets
   are not excluded. A hint, not significant: earlier RGB frames match better than later ones (−1: 0.132, +1: 0.115,
   s.e. ≈ 0.013), which would fit thermal lagging RGB by a fraction of a frame.
+- **Visual check (user, 2026-12-14): RGB and thermal are in sync.** Side-by-side and green/magenta overlay videos
+  of the common-FOV frames, with the shared LiDAR boxes drawn in both cameras, on 8 test sequences chosen for motion
+  (the 4 with the highest yaw rate, 2 at ≈ 80 km/h, 2 with the most pedestrians; `projects/data_stats/dsert_sync_videos.py`,
+  output `$IRWM_OUTPUT_ROOT/dsert/sync_videos/`). The user saw no time offset between the cameras, so paired RGB/thermal
+  frames are treated as the same instant. The world-model clips (`dsert_test_s2_c4h3`) step 200 ms between frames:
+  measured from `time_stamp` on all 936 clips, 196.4–201.5 ms per step (median 200.7).
 - Sequences are short: ≈ 114 frames ≈ 11 s on average, 35.8 min in total.
 - DINO-Foresight step ≈ 0.17 s ⇒ **stride 2 = 0.197 s** is the closest. Clip counts (4 context frames + K future
   steps, no window crossing a sequence boundary):
