@@ -349,7 +349,10 @@ def save_detections(path: Path, detections: list[dict], *, head: str, split: Fli
     """Write the detections file of ``head`` on ``split`` (write-once); returns its SHA-256.
 
     ``FileExistsError`` if ``path`` exists and not ``overwrite``; ``ValueError`` on a detection whose
-    ``image_id`` is not in ``split``. Written to ``<path>.tmp``, then renamed.
+    ``image_id`` is not in ``split``. Written to ``<path>.tmp``, then renamed. A split class may name extra
+    per-record attributes in ``detection_image_fields`` (DSERT: ``sequence``, ``weather``, ``light``,
+    ``frame_idx``); they are copied into each ``images`` entry so the file can be scored per condition offline.
+    Splits without it (FLIR v2, aligned, KAIST) write exactly the keys they did before.
     """
     path = Path(path)
     if path.exists() and not overwrite:
@@ -363,11 +366,15 @@ def save_detections(path: Path, detections: list[dict], *, head: str, split: Fli
 
     meta = frozen_meta(head)
     video = hasattr(split, "video_tags")  # FLIR v2: per-image video ids and the split's tags
+    extra = tuple(getattr(split, "detection_image_fields", ()))  # e.g. DSERT: sequence, weather, light
     images = []
     for r in split.records:
         im = {"image_id": r.image_id, "file_name": r.file_name, "width": r.width, "height": r.height}
         if video:
             im.update(video_id=r.video_id, frame_index=r.frame_index)
+        for key in extra:
+            v = getattr(r, key)
+            im[key] = v.item() if hasattr(v, "item") else v
         images.append(im)
     obj = {
         "format": FORMAT,

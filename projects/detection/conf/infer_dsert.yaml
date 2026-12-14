@@ -1,0 +1,27 @@
+# DSERT-RoLL test inference (user, 2026-12-14): frozen DSERT heads on the dsert_v1 test split (official val,
+# 58 sequences, common-FOV 560x448 frames), raw detections saved for local scoring. No metrics are computed here.
+# Launcher: slurm/infer_dsert.sh (one SLURM job per head, each staging only the camera(s) it runs on):
+#   bash slurm/infer_dsert.sh ctcomp3
+#   bash slurm/infer_dsert.sh ctcomp3 --cross-modal          # also each head on the other camera
+# Detection files are write-once: a rerun stops before loading anything unless overwrite=true.
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: detection
+
+heads: [dsert_dinopca_ft2_rgb, dsert_dinopca_ft2_ir]  # all 2-class (bike merged) or all 3-class; merge_bike follows
+cross_modal: false         # false: each head on its own camera only; true: every head on both cameras
+test_modalities: null      # explicit camera list for every head (overrides cross_modal); null = as above
+split: test
+batch_size: 16             # no prediction depends on it
+num_workers: ${cluster.num_workers}
+device: cuda
+msda: cuda                 # detrex deformable attention: cuda (compiled op, cluster) | auto | pytorch
+overwrite: false
+log_every: 50              # progress line every N batches (0: off)
+max_images: null           # smoke runs only: first N frames, written as <camera>_test-first<N>.json.gz

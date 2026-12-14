@@ -375,6 +375,8 @@ class DsertSplit:
 
     dataset = "dsert"
     class_names: tuple[str, ...] = DSERT_CLASS_NAMES
+    # per-image keys save_detections copies into detections files (per-condition scoring offline, 2026-12-14)
+    detection_image_fields: tuple[str, ...] = ("sequence", "weather", "light", "frame_idx")
 
     def __init__(self, modality: Modality, split: str, root: Path, records: list[DsertRecord], *,
                  fov: FovMode = "common", frame_size: tuple[int, int] = FRAME_SIZE, n_hidden: int = 0,
