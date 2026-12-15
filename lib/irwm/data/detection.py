@@ -493,15 +493,18 @@ class DsertDetectionDataModule(KaistDetectionDataModule):
     own boxes, which are the same 3D objects projected into it. ``fov="common"`` (default) crops both cameras to
     the region both see and resamples it to ``frame_size``; ``fov="full"`` keeps native frames.
     ``train_stride`` keeps 1 labelled frame in ``train_stride`` per sequence for training (10 Hz frames are near
-    duplicates); 1 = every frame. ``sequences`` restricts every split. No ignore regions, no occlusion levels.
+    duplicates); 1 = every frame. ``sequences`` restricts every split. No occlusion levels.
     GT categories are ``{1: vehicle, 2: pedestrian, 3: bike}``; with ``merge_bike`` (2026-12-11) bike boxes are
-    pedestrian boxes and the categories are ``{1: vehicle, 2: pedestrian}``.
+    pedestrian boxes and the categories are ``{1: vehicle, 2: pedestrian}``; with ``ignore_bike`` (2026-12-15) bike
+    boxes are ignore regions (KAIST's handling: no target, ignore-only frames left out of training, crowd in GT)
+    and the categories are ``{1: vehicle, 2: pedestrian}``.
     """
 
     def __init__(self, *, root=None, fov: str = "common", frame_size: Sequence[int] | None = None,
                  split_set: dict | None = None, sequences: Sequence[str] | None = None, train_stride: int = 1,
                  val_stride: int = 1, train_eval_stride: int | None = None, empty_ratio: EmptyRatio = 0.25,
-                 seed: int = 0, augment: Callable | None = None, merge_bike: bool = False, **kwargs) -> None:
+                 seed: int = 0, augment: Callable | None = None, merge_bike: bool = False,
+                 ignore_bike: bool = False, **kwargs) -> None:
         from irwm.data.dsert import FRAME_SIZE
 
         super().__init__(root=root, val_stride=val_stride, train_eval_stride=train_eval_stride,
@@ -516,12 +519,15 @@ class DsertDetectionDataModule(KaistDetectionDataModule):
         self.sequences = None if sequences is None else tuple(sequences)
         self.train_stride = int(train_stride)
         self.merge_bike = bool(merge_bike)
+        self.ignore_bike = bool(ignore_bike)
+        if self.merge_bike and self.ignore_bike:
+            raise ValueError("merge_bike and ignore_bike are exclusive")
 
     @property
     def class_names(self) -> tuple[str, ...]:
         from irwm.data.dsert import DSERT_CLASS_NAMES, DSERT_MERGED_CLASS_NAMES
 
-        return DSERT_MERGED_CLASS_NAMES if self.merge_bike else DSERT_CLASS_NAMES
+        return DSERT_MERGED_CLASS_NAMES if self.merge_bike or self.ignore_bike else DSERT_CLASS_NAMES
 
     @property
     def label_to_category_id(self) -> dict[int, int]:
@@ -540,7 +546,8 @@ class DsertDetectionDataModule(KaistDetectionDataModule):
                 doc = load_split_set()
             seqs = [s for s in self.sequences if s in set(doc["splits"][split])]
         return DsertSplit.load(self.modality, split, self.root, fov=self.fov, frame_size=self.frame_size,
-                               split_set=self.split_set, sequences=seqs, merge_bike=self.merge_bike)
+                               split_set=self.split_set, sequences=seqs, merge_bike=self.merge_bike,
+                               ignore_bike=self.ignore_bike)
 
     def setup(self, stage: str | None = None) -> None:
         if self.train_set is not None:

@@ -5,8 +5,8 @@
 #
 #   slurm/infer_dsert.sh <site> [--heads h1,h2] [--cross-modal] [--dry-run] [-- hydra overrides...]
 #
-#   --heads        comma list of frozen DSERT heads (dsert_dinopca[_aug|_aug2|_augpt2|_ft2]_<rgb|ir>) or the
-#                  aliases ft2, aug2, augpt2, aug, base (both cameras of that variant), <variant>_<rgb|ir>
+#   --heads        comma list of frozen DSERT heads (dsert_dinopca[_aug|_aug2|_augpt2|_ft2|_ft2clean]_<rgb|ir>) or the
+#                  aliases ft2, ft2clean, aug2, augpt2, aug, base (both cameras of that variant), <variant>_<rgb|ir>
 #                  (e.g. ft2_ir; rgb / ir = baseline). Default: ft2.
 #   --cross-modal  also run each head on the other camera (stages both cameras; cross_modal=true).
 #   --dry-run      print the exact sbatch command of every job and submit nothing.
@@ -55,14 +55,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ALL_HEADS=(dsert_dinopca_rgb dsert_dinopca_ir dsert_dinopca_aug_rgb dsert_dinopca_aug_ir
            dsert_dinopca_aug2_rgb dsert_dinopca_aug2_ir dsert_dinopca_augpt2_rgb dsert_dinopca_augpt2_ir
-           dsert_dinopca_ft2_rgb dsert_dinopca_ft2_ir)
+           dsert_dinopca_ft2_rgb dsert_dinopca_ft2_ir dsert_dinopca_ft2clean_rgb dsert_dinopca_ft2clean_ir)
 heads=()
 IFS=',' read -ra req <<< "${heads_arg}"
 for h in "${req[@]}"; do
     case "${h}" in
         base) heads+=(dsert_dinopca_rgb dsert_dinopca_ir) ;;
-        aug|aug2|augpt2|ft2) heads+=("dsert_dinopca_${h}_rgb" "dsert_dinopca_${h}_ir") ;;
-        rgb|ir|aug_rgb|aug_ir|aug2_rgb|aug2_ir|augpt2_rgb|augpt2_ir|ft2_rgb|ft2_ir) heads+=("dsert_dinopca_${h}") ;;
+        aug|aug2|augpt2|ft2|ft2clean) heads+=("dsert_dinopca_${h}_rgb" "dsert_dinopca_${h}_ir") ;;
+        rgb|ir|aug_rgb|aug_ir|aug2_rgb|aug2_ir|augpt2_rgb|augpt2_ir|ft2_rgb|ft2_ir|ft2clean_rgb|ft2clean_ir) heads+=("dsert_dinopca_${h}") ;;
         *) heads+=("${h}") ;;
     esac
 done

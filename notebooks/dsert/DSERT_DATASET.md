@@ -379,6 +379,33 @@ Measured on all 21,679 frames before training (ad-hoc scripts, now reproduced by
 10. **Thermal input is 8-bit, tone-mapped per frame, and upsampled** (467×354 native → 560×448), while RGB is
     downsampled ≈ 2.8×. That difference is part of the modality, not an artefact to remove, but it should be stated
     alongside any RGB-vs-IR result.
+11. **Some sequences have blank cameras (checked 2026-12-14 over all 190 sequences: byte-identical consecutive
+    frames, per-frame contrast, frame-to-frame change, then by eye).** The LiDAR boxes are still there, so blank
+    frames count as misses for the head on that camera. "Test" below is the official val split (= `dsert_v1` test).
+
+    | Sequence | Split | RGB | Thermal | Boxes |
+    |---|---|---|---|---|
+    | `Heavy_Snow/2025_02_12_07_54_14` | test | **frozen pure white**: 147 of 148 JPEGs byte-identical, 255 everywhere | **featureless** (fixed-pattern noise only, even contrast-stretched) | 246 vehicle |
+    | `Heavy_Snow/2025_02_12_05_29_33` | test | near-black (mean 5); stretched shows only snow glare and a few lights | **featureless** | 89 vehicle |
+    | `Light_Snow/2025_02_12_08_15_05` | test | **saturated pure white**, all 36 frames (not frozen, but 255 everywhere) | fine, pedestrian clearly visible | 36 pedestrian |
+    | `Heavy_Snow/2025_02_12_07_32_26`, `_07_34_05`, `_05_26_58` | train | snow on the lens, scene barely visible | **featureless** | |
+    | `Heavy_Snow/2025_02_12_07_26_35`, `_07_31_46` | train | snow on the lens, washed out | 07_26_35 shows hot cars; 07_31_46 featureless | |
+
+    - **Heavy snow is a sensor-obstruction condition, not a "thermal sees through snow" one.** The thermal lens seems
+      covered in 6 of 7 heavy-snow sequences (per-frame std 6–11 vs a dataset median of 39), and RGB is covered or
+      washed out in all 7. Do not read heavy-snow AP as a modality comparison.
+    - **The two test snow sequences carry no signal in either camera** (335 vehicle boxes). They lower both heads
+      equally and cannot be detected by any image model. Report test AP with and without them.
+      `Light_Snow/08_15_05` is different: RGB fails, thermal works. That is the real domain-shift case and should stay.
+    - **Overexposed RGB** in `Clear/2025_07_06_*` (18_29_59, 18_30_50, 17_38_51 train; 16_16_34, 17_36_45 test) is
+      near-saturated but keeps some structure, with thermal normal. This matches their `Over_Expose` label and stays.
+    - **Not defects:** frames with no change from the previous frame in both cameras (e.g. `Clear/2025_04_14_03_10_04`)
+      are the ego car standing still, and dark RGB in `Low_Light` sequences is the expected condition.
+    - The two analysis notebooks disagree here: `dsert_wm_rollout.ipynb` drops only `Heavy_Snow/07_54_14` (and wrongly
+      calls its thermal normal and `Light_Snow/08_15_05` "2 duplicates"). `dsert_test_eval.ipynb` (2026-12-15, user
+      decision) drops all 3 test sequences above, including `Light_Snow/08_15_05`: RGB cannot work there at all, so
+      the cameras are not comparable on it. Its §0 scores them separately (heavy snow: vehicle AP50 ≈ 0 for both
+      cameras; light snow over-exposed: pedestrian AP50 RGB 0.000, thermal 0.738), and the rest uses 55 sequences.
 
 **Training defaults** (`conf/train_dsert.yaml`): heads `dsert_dinopca_{rgb,ir}`, the CMHT / KAIST baseline recipe
 (20 epochs, lr 1e-4 → ×0.1 at 15, flip only, val every 2 epochs, best `val/AP` exported), negatives sampled at

@@ -14,7 +14,10 @@ subset is downloaded, under ``$IRWM_DATA_ROOT/dsert-roll/`` (``notebooks/dsert/D
   Both cameras label the **same** objects with the same track ids, so RGB and thermal share one ground truth up to
   geometry. ``label.pkl`` is a pickle from the internet: it is read with an allow-list unpickler (numpy only).
 - **Label space (2026-12-10):** the dataset's 3 classes, vehicle = 0, pedestrian = 1, bike = 2 (COCO ids 1..3).
-  No other class exists, so there are no ignore regions.
+  No other class exists, so there are no ignore regions by default. ``merge_bike`` (2026-12-11) relabels bike as
+  pedestrian; ``ignore_bike`` (2026-12-15) instead makes every bike box an **ignore region** (KAIST's rule: not a
+  loss target, ``iscrowd: 1`` once per category in COCO GT, so a detection on a bike is neither TP nor FP). Both
+  give the 2-class label space vehicle = 0, pedestrian = 1.
 - **Common field of view (``fov="common"``, the default).** The two cameras do not see the same region: thermal
   misses strips at the left and right of RGB, and RGB misses strips at the top and bottom of thermal. Each frame is
   cropped to the region both cameras see (``COMMON_FOV_CROP``, from the calibration homography, inside the common
@@ -90,6 +93,7 @@ VAL_MIN_STRATUM = 3  # strata with fewer sequences stay whole in train
 _SPLITS_DIR = Path(__file__).with_name("dsert_splits")
 _MAX_FRAMES = 1000  # image_id = seq_no * 1000 + frame_idx
 _MAX_OBJECTS = 100  # ann_id = image_id * 100 + k
+_CROWD_ID_OFFSET = 10**8  # ignore-region ann ids (ignore_bike): above every image_id * 100 + k (< 2e7)
 
 _ALLOWED_GLOBALS = frozenset({
     ("numpy", "ndarray"), ("numpy", "dtype"),
@@ -401,11 +405,15 @@ class DsertSplit:
     @classmethod
     def load(cls, modality: Modality, split: DsertSplitName, root: Path | None = None, *, fov: FovMode = "common",
              frame_size: tuple[int, int] = FRAME_SIZE, split_set: Mapping | None = None,
-             sequences: Iterable[str] | None = None, merge_bike: bool = False) -> DsertSplit:
+             sequences: Iterable[str] | None = None, merge_bike: bool = False,
+             ignore_bike: bool = False) -> DsertSplit:
         """Every labelled frame of the sequences of ``split`` (``sequences`` restricts them). No image I/O.
 
         ``merge_bike=True``: bike boxes become pedestrian boxes (label 1); classes ``DSERT_MERGED_CLASS_NAMES``.
+        ``ignore_bike=True`` (2026-12-15): bike boxes become ``ignore_boxes`` (no target, crowd in GT); same classes.
         """
+        if merge_bike and ignore_bike:
+            raise ValueError("merge_bike and ignore_bike are exclusive")
         if modality not in get_args(Modality):
             raise ValueError(f"Unknown modality {modality!r}; expected one of {list(get_args(Modality))}")
         if split not in get_args(DsertSplitName):
@@ -447,7 +455,9 @@ class DsertSplit:
                     raise ValueError(f"{s}/{frame_idx}: {len(names)} objects exceed the ann_id scheme")
                 image_id = seq_no[s] * _MAX_FRAMES + frame_idx
                 loc = np.asarray(a["location"], dtype=np.float64).reshape(-1, 3)
-                idx = np.flatnonzero(keep)
+                is_bike = np.array([SOURCE_TO_LABEL[n] == 2 for n in names], dtype=bool).reshape(-1)
+                ign = np.flatnonzero(keep & is_bike) if ignore_bike else np.zeros(0, dtype=np.int64)
+                idx = np.flatnonzero(keep & ~is_bike) if ignore_bike else np.flatnonzero(keep)
                 file_name = str(f["sensor"][PATH_KEYS[modality]])
                 records.append(DsertRecord(
                     image_id=image_id, file_name=file_name, path=(root / file_name).resolve(),
@@ -456,13 +466,13 @@ class DsertSplit:
                     ann_ids=image_id * _MAX_OBJECTS + idx.astype(np.int64),
                     object_ids=np.asarray(a["obj_ids"], dtype=np.int64)[idx],
                     distances=np.hypot(loc[idx, 0], loc[idx, 1]).astype(np.float32),
-                    ignore_boxes=np.zeros((0, 4), dtype=np.float32), sequence=s,
+                    ignore_boxes=np.asarray(boxes[ign], dtype=np.float32).reshape(-1, 4), sequence=s,
                     weather=str(meta["weather"]), light=str(meta["light"]), frame_idx=frame_idx,
                     time_stamp_ns=int(f["time_stamp"]), crop_box=crop, native_size=NATIVE_SIZE[modality]))
         records.sort(key=lambda r: r.image_id)
         return cls(modality, split, root, records, fov=fov, frame_size=frame_size, n_hidden=n_hidden,
                    n_outside_fov=n_outside,
-                   class_names=DSERT_MERGED_CLASS_NAMES if merge_bike else DSERT_CLASS_NAMES)
+                   class_names=DSERT_MERGED_CLASS_NAMES if merge_bike or ignore_bike else DSERT_CLASS_NAMES)
 
     @property
     def label_to_category_id(self) -> dict[int, int]:
@@ -502,7 +512,10 @@ class DsertSplit:
         return DsertImageDataset(self, transform)
 
     def to_coco_gt(self, area: Literal["normalised", "native"] = "normalised") -> dict:
-        """COCO ground truth over ``class_names`` (vehicle / pedestrian / bike = ids 1..3), no crowd. JSON-serialisable.
+        """COCO ground truth over ``class_names`` (vehicle / pedestrian / bike = ids 1..3). JSON-serialisable.
+
+        Ignore boxes (``ignore_bike``) are emitted once per category with ``iscrowd: 1`` (COCOeval matches crowd only
+        within a category), ids ``(c + 1)·10⁸ + image_id·100 + j``, above every object id.
 
         ``normalised`` areas are rescaled to a 640×512 frame from the **record's frame** (TechStack §3.4): under
         ``fov="common"`` both cameras' frames cover the same scene, so their size buckets hold the same objects.
@@ -521,6 +534,14 @@ class DsertSplit:
                                     "bbox": [float(v) for v in b],
                                     "area": normalised_area(bw, bh, r.width, r.height) if area == "normalised"
                                     else bw * bh, "iscrowd": 0})
+            for j, b in enumerate(r.ignore_boxes):
+                bw, bh = float(b[2]), float(b[3])
+                for c, cid in enumerate(label_to_cat.values()):
+                    annotations.append({"id": (c + 1) * _CROWD_ID_OFFSET + int(r.image_id) * _MAX_OBJECTS + j,
+                                        "image_id": int(r.image_id), "category_id": cid,
+                                        "bbox": [float(v) for v in b],
+                                        "area": normalised_area(bw, bh, r.width, r.height) if area == "normalised"
+                                        else bw * bh, "iscrowd": 1})
         categories = [{"id": label_to_cat[k], "name": n} for k, n in enumerate(self.class_names)]
         return {"images": images, "annotations": annotations, "categories": categories}
 

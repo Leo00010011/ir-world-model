@@ -35,6 +35,11 @@
 #   dsert_dinopca_ft2_<rgb|ir>     conservative fine-tune of det_rgb / det_ir with its architecture unchanged
 #                                  (dsert_regime=finetune: lr 2e-5, wd 1e-4, augmentation, no dropout / layer cuts)
 #   Launch all six: bash slurm/train_dsert_augreg.sh ctcomp3 --merged   (--init scratch|pretrained|finetune: two)
+# Data-cleaning variant (2026-12-15):
+#   dsert_dinopca_ft2clean_<rgb|ir>   ft2 without the snow sequences that are blank in both cameras (every Heavy_Snow
+#                                  sequence, and Light_Snow + Over_Expose): dsert.exclude_conditions, train and val;
+#                                  and bike boxes as ignore regions, not pedestrians (dsert.ignore_bike)
+#   Launch both: bash slurm/train_dsert_ft2clean.sh ctcomp3
 defaults:
   - irwm_base
   - _self_
@@ -59,7 +64,11 @@ dsert:
   train_eval_stride: 10    # train-set metrics: 1 in 10 frames per sequence (~1 s) = ~1.4k frames; null = off
   fp_thresholds: [0.3, 0.5]  # score thresholds of the empty-frame metrics (FPPI@t, frac_fp@t)
   sequences: null          # null = every sequence; a list ("Weather/YYYY_MM_DD_hh_mm_ss") restricts every split
+  exclude_conditions: []   # 2026-12-15: drop train/val sequences by {weather[, light]} (no light = every light);
+                           # values as in the split set's strata, e.g. {weather: Heavy_Snow, light: Over_Expose}
   merge_bike: false        # true (2026-12-11): bike boxes are pedestrian boxes -> 2 classes; needs detector.num_classes 2
+  ignore_bike: false       # true (2026-12-15): bike boxes are ignore regions (no target, crowd in GT) -> 2 classes;
+                           # exclusive with merge_bike
 
 data:
   batch_size: 16

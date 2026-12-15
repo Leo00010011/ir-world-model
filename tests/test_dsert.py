@@ -292,6 +292,44 @@ def test_merge_bike(dsert):
     assert [c["name"] for c in dm.val_gt["categories"]] == ["vehicle", "pedestrian"]
 
 
+def test_ignore_bike(dsert):
+    """ignore_bike (2026-12-15): bike boxes become ignore regions (no target, crowd in GT); 2 classes."""
+    from irwm.detection.coco_val import coco_map
+
+    root, doc = dsert
+    full = DsertSplit.load("thermal", "train", root, split_set=doc)
+    ign = DsertSplit.load("thermal", "train", root, split_set=doc, ignore_bike=True)
+    assert ign.class_names == DSERT_MERGED_CLASS_NAMES and ign.label_to_category_id == {0: 1, 1: 2}
+    n_bike = 0
+    for a, b in zip(full.records, ign.records):
+        bike = a.labels == 2
+        n_bike += int(bike.sum())
+        np.testing.assert_array_equal(b.boxes, a.boxes[~bike])
+        np.testing.assert_array_equal(b.ignore_boxes, a.boxes[bike].astype(np.float32))
+        assert b.labels.tolist() == a.labels[~bike].tolist() and 2 not in b.labels.tolist()
+    assert n_bike > 0
+    assert ign.records[0].labels.tolist() == [0, 0] and len(ign.records[0].ignore_boxes) == 1
+    gt = ign.to_coco_gt()
+    crowd = [a for a in gt["annotations"] if a["iscrowd"]]
+    assert len(crowd) == 2 * n_bike and {a["category_id"] for a in crowd} == {1, 2}
+    ids = [a["id"] for a in gt["annotations"]]
+    assert len(ids) == len(set(ids))
+    # a detection on a bike is neither TP nor FP: AP stays 1 with or without it
+    dets = [{"image_id": a["image_id"], "category_id": a["category_id"], "bbox": a["bbox"], "score": 0.9}
+            for a in gt["annotations"] if not a["iscrowd"]]
+    on_bike = [{"image_id": a["image_id"], "category_id": 2, "bbox": a["bbox"], "score": 0.95}
+               for a in crowd if a["category_id"] == 2]
+    assert coco_map(gt, dets + on_bike, class_names=DSERT_MERGED_CLASS_NAMES)["AP"] == pytest.approx(
+        coco_map(gt, dets, class_names=DSERT_MERGED_CLASS_NAMES)["AP"])
+    with pytest.raises(ValueError, match="exclusive"):
+        DsertSplit.load("thermal", "train", root, split_set=doc, merge_bike=True, ignore_bike=True)
+    dm = DsertDetectionDataModule(modality="rgb", root=root, split_set=doc, batch_size=1, ignore_bike=True)
+    dm.setup()
+    assert dm.class_names == DSERT_MERGED_CLASS_NAMES and dm.train_set.split.class_names == DSERT_MERGED_CLASS_NAMES
+    assert any(a["iscrowd"] for a in dm.val_gt["annotations"]) or not any(
+        len(r.ignore_boxes) for r in dm.val_set.split.records)
+
+
 def test_image_dataset_crop_and_resize(dsert):
     root, doc = dsert
     th = DsertSplit.load("thermal", "train", root, split_set=doc)
@@ -467,6 +505,39 @@ class TestConfigs:
         else:
             assert cfg.pretrained.name is None
 
+    @pytest.mark.parametrize("cam,modality", [("rgb", "rgb"), ("ir", "thermal")])
+    def test_ft2clean_heads(self, irwm_env, cam, modality):
+        """ft2 + no blank snow sequences in train / val + bike as ignore regions (2026-12-15)."""
+        from irwm.data.dsert import load_split_set
+
+        entry = _entry()
+        cfg = _compose([f"dsert=dsert_dinopca_ft2clean_{cam}"])
+        entry.check_config(cfg)
+        ft2 = _compose([f"dsert=dsert_dinopca_ft2_{cam}"])
+        assert cfg.name == f"dsert_dinopca_ft2clean_{cam}" and cfg.modality == modality
+        assert cfg.dsert.ignore_bike and not cfg.dsert.merge_bike and cfg.detector.num_classes == 2
+        assert entry.dsert_class_names(cfg) == DSERT_MERGED_CLASS_NAMES
+        for key in ("optim", "data", "trainer", "pretrained", "encoder"):  # the ft2 recipe, unchanged
+            assert OmegaConf.to_container(cfg[key]) == OmegaConf.to_container(ft2[key]), key
+        doc = load_split_set()
+        seqs = entry._sequences(cfg)
+        strata = {s: tuple(doc["strata"][s]) for s in seqs}
+        assert not any(w == "Heavy_Snow" or (w, li) == ("Light_Snow", "Over_Expose") for w, li in strata.values())
+        dropped = [s for sp in ("train", "val") for s in doc["splits"][sp] if s not in set(seqs)]
+        assert dropped and all(doc["strata"][s][0] == "Heavy_Snow" for s in dropped)
+        assert not set(seqs) & set(doc["splits"]["test"])
+        assert len(seqs) + len(dropped) == doc["n_sequences"]["train"] + doc["n_sequences"]["val"]
+        assert entry._sequences(ft2) is None
+
+    def test_bad_ft2clean_config(self, irwm_env):
+        check = _entry().check_config
+        with pytest.raises(ValueError, match="exclusive"):
+            check(_compose(["dsert=dsert_dinopca_ft2clean_ir", "dsert.merge_bike=true"]))
+        with pytest.raises(ValueError, match="unknown value"):
+            check(_compose(["dsert=dsert_dinopca_ft2clean_ir", "dsert.exclude_conditions=[{weather: Heavy Snow}]"]))
+        with pytest.raises(ValueError, match="weather"):
+            check(_compose(["dsert=dsert_dinopca_ft2clean_ir", "dsert.exclude_conditions=[{light: Over_Expose}]"]))
+
     def test_bad_merged_config(self, irwm_env):
         check = _entry().check_config
         with pytest.raises(ValueError, match="num_classes"):
@@ -548,7 +619,7 @@ class TestConfigs:
         assert frozen_dir("dsert_dinopca_rgb").name == "dsert_dinopca_rgb"
         assert FROZEN_DATASET["dsert_dinopca_aug_ir"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_ir"] == "thermal"
         assert FROZEN_DATASET["dsert_dinopca_aug_rgb"] == "dsert" and FROZEN_MODALITY["dsert_dinopca_aug_rgb"] == "rgb"
-        for v in ("aug2", "augpt2", "ft2"):
+        for v in ("aug2", "augpt2", "ft2", "ft2clean"):
             assert FROZEN_DATASET[f"dsert_dinopca_{v}_rgb"] == "dsert" and FROZEN_MODALITY[f"dsert_dinopca_{v}_ir"] == "thermal"
 
 
@@ -613,6 +684,19 @@ class TestLauncher:
         ok = subprocess.run(["bash", "slurm/train_dsert.sh", "ctcomp3", "--dry-run", "--heads", "augpt2_rgb,ft2_rgb"],
                             cwd=REPO, capture_output=True, text=True, env=env)
         assert ok.returncode == 0, ok.stderr
+
+    def test_ft2clean_launcher(self, tmp_path):
+        env = {**os.environ, "IRWM_CKPT_ROOT": str(tmp_path)}  # no detection/ dir: the FLIR head check is skipped
+        out = subprocess.run(["bash", "slurm/train_dsert_ft2clean.sh", "ctcomp3", "--dry-run"], cwd=REPO,
+                             capture_output=True, text=True, env=env, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert [ln.split()[1] for ln in lines] == ["dsert_dinopca_ft2clean_rgb", "dsert_dinopca_ft2clean_ir"]
+        assert "IRWM_STAGE_DSERT_MODALITIES=rgb" in lines[0] and "IRWM_STAGE_DSERT_MODALITIES=thermal" in lines[1]
+        assert all("--time=720" in ln for ln in lines)
+        out = subprocess.run(["bash", "slurm/train_dsert_ft2clean.sh", "ctcomp3", "--dry-run", "--only", "ir",
+                              "--", "seed=1"], cwd=REPO, capture_output=True, text=True, env=env, check=True).stdout
+        lines = [ln for ln in out.splitlines() if ln.startswith("[dry-run")]
+        assert len(lines) == 1 and "dsert=dsert_dinopca_ft2clean_ir" in lines[0] and "seed=1" in lines[0]
 
     def test_init_needs_merged(self):
         res = subprocess.run(["bash", "slurm/train_dsert_augreg.sh", "ctcomp3", "--dry-run", "--init", "scratch"],

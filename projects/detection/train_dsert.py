@@ -17,7 +17,10 @@ its rider, and bike has only 12 train / 3 val tracks), a 2-class head (vehicle, 
 (``pretrained.name`` ``det_rgb`` / ``det_ir``, class_map ``[2, 0]``: car → vehicle, person → pedestrian;
 ``irwm.detection.pretrained``), for more diverse readers. ``dsert_dinopca_ft2_<rgb|ir>`` fine-tune the same FLIR
 heads conservatively: their architecture unchanged (every tensor but the class rows copied), lr 2e-5, wd 1e-4,
-augmentation (``conf/dsert_regime/finetune.yaml``). Smoke mode turns augmentation off but still loads the
+augmentation (``conf/dsert_regime/finetune.yaml``). ``dsert_dinopca_ft2clean_<rgb|ir>`` (2026-12-15) are ft2 trained and
+selected without the snow sequences whose frames are blank in both cameras (``dsert.exclude_conditions``: every
+Heavy_Snow sequence and Light_Snow + Over_Expose), with bike boxes as ignore regions instead of pedestrians
+(``dsert.ignore_bike``: few tracks, and riders confused the pedestrian class). Smoke mode turns augmentation off but still loads the
 pretrained head.
 
 Each validation scores the val sequences (``val/*``) and a fixed train subset (``train_eval/*``): AP, AP50 and
@@ -83,16 +86,48 @@ def _container(node: DictConfig | dict) -> dict:
     return OmegaConf.to_container(node, resolve=True)  # type: ignore[return-value]
 
 
+def _exclude_conditions(cfg: DictConfig) -> list[dict[str, str]]:
+    """``dsert.exclude_conditions``: a list of ``{weather[, light]}`` (an absent ``light`` matches every light)."""
+    excl = cfg.dsert.get("exclude_conditions")
+    return [] if not excl else [dict(_container(c)) for c in excl]
+
+
 def _sequences(cfg: DictConfig) -> tuple[str, ...] | None:
+    """The train / val sequences of the run: ``dsert.sequences`` (null = all of them), minus every sequence whose
+    ``(weather, light)`` matches one of ``dsert.exclude_conditions`` (2026-12-15: blank snow sequences). The test
+    split is never loaded here, so the filter does not touch it."""
     seqs = cfg.dsert.get("sequences")
-    return None if seqs is None else tuple(seqs)
+    excl = _exclude_conditions(cfg)
+    if not excl:
+        return None if seqs is None else tuple(seqs)
+    from irwm.data.dsert import load_split_set
+
+    doc = load_split_set()
+    strata = doc["strata"]
+    weathers = {w for w, _ in strata.values()}
+    lights = {li for _, li in strata.values()}
+    for c in excl:
+        if set(c) - {"weather", "light"} or "weather" not in c:
+            raise ValueError(f"dsert.exclude_conditions entries are {{weather[, light]}}, got {c}")
+        if c["weather"] not in weathers or ("light" in c and c["light"] not in lights):
+            raise ValueError(f"dsert.exclude_conditions {c}: unknown value (weather {sorted(weathers)}, "
+                             f"light {sorted(lights)})")
+    pool = list(seqs) if seqs is not None else [s for sp in ("train", "val") for s in doc["splits"][sp]]
+
+    def excluded(s: str) -> bool:
+        w, li = strata[s]
+        return any(c["weather"] == w and c.get("light", li) == li for c in excl)
+
+    return tuple(s for s in pool if not excluded(s))
 
 
 def dsert_class_names(cfg: DictConfig) -> tuple[str, ...]:
-    """The head's classes: vehicle / pedestrian / bike, or vehicle / pedestrian with ``dsert.merge_bike``."""
+    """The head's classes: vehicle / pedestrian / bike, or vehicle / pedestrian with ``dsert.merge_bike`` or
+    ``dsert.ignore_bike``."""
     from irwm.data.dsert import DSERT_CLASS_NAMES, DSERT_MERGED_CLASS_NAMES
 
-    return DSERT_MERGED_CLASS_NAMES if cfg.dsert.get("merge_bike", False) else DSERT_CLASS_NAMES
+    two = cfg.dsert.get("merge_bike", False) or cfg.dsert.get("ignore_bike", False)
+    return DSERT_MERGED_CLASS_NAMES if two else DSERT_CLASS_NAMES
 
 
 def check_config(cfg: DictConfig) -> None:
@@ -108,10 +143,13 @@ def check_config(cfg: DictConfig) -> None:
         raise ValueError(f"{cfg.name!r} is not a DSERT head name (dsert_<backbone>_<rgb|ir>)")
     if FROZEN_MODALITY[cfg.name] != cfg.modality:
         raise ValueError(f"{cfg.name}: modality {cfg.modality!r}, expected {FROZEN_MODALITY[cfg.name]!r}")
+    if cfg.dsert.get("merge_bike", False) and cfg.dsert.get("ignore_bike", False):
+        raise ValueError("dsert.merge_bike and dsert.ignore_bike are exclusive")
     names = dsert_class_names(cfg)
     if cfg.detector.num_classes != len(names):
         raise ValueError(f"detector.num_classes {cfg.detector.num_classes} != {len(names)} {names} "
-                         f"(dsert.merge_bike={cfg.dsert.get('merge_bike', False)})")
+                         f"(dsert.merge_bike={cfg.dsert.get('merge_bike', False)}, "
+                         f"dsert.ignore_bike={cfg.dsert.get('ignore_bike', False)})")
     if detector_arch(cfg.detector) != "dino" or cfg.encoder.policy != "native":
         raise ValueError(f"{cfg.name}: DSERT heads use the frozen-encoder DINO head at policy 'native'")
     if cfg.dsert.fov not in ("common", "full"):
@@ -187,6 +225,7 @@ def main(cfg: DictConfig) -> None:
                      train_stride=cfg.dsert.train_stride, val_stride=cfg.dsert.val_stride,
                      train_eval_stride=None if te_stride is None else int(te_stride),
                      empty_ratio=cfg.data.empty_ratio, seed=cfg.seed, merge_bike=bool(cfg.dsert.merge_bike),
+                     ignore_bike=bool(cfg.dsert.get("ignore_bike", False)),
                      augment=DetectionAugment.from_config(_container(cfg.data.augment), cfg.modality))
     if smoke:
         train = DsertDetectionDataModule(**dm_kwargs).load_split("train")
@@ -258,7 +297,9 @@ def main(cfg: DictConfig) -> None:
     common = {"name": cfg.name, "dataset": cfg.dataset, "modality": cfg.modality, "arch": model.arch,
               "encoder_kind": cfg.encoder.get("kind"), "policy": policy, "image_size": list(model.image_size),
               "msda": msda, "class_names": list(class_names), "sequences": list(seqs) if seqs else None,
-              "merge_bike": bool(cfg.dsert.merge_bike), "pretrained": pretrained,
+              "exclude_conditions": _exclude_conditions(cfg) or None,
+              "merge_bike": bool(cfg.dsert.merge_bike), "ignore_bike": bool(cfg.dsert.get("ignore_bike", False)),
+              "pretrained": pretrained,
               "split_set": SPLIT_SET, "fov": cfg.dsert.fov, "frame_size": list(cfg.dsert.frame_size),
               "train_stride": int(cfg.dsert.train_stride), **counts, "fit_wall_s": fit_s,
               "augment": _container(cfg.data.augment) if dm.augment is not None else None,

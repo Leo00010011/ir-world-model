@@ -11,7 +11,7 @@ CMHT (2026-12-07; car / van / truck, KAIST baseline recipe) ``cmht_dinopca_{rgb,
 (2026-12-10; vehicle / pedestrian / bike, common field of view, same recipe) ``dsert_dinopca_{rgb,ir}``
 (+ the KAIST augreg variant ``dsert_dinopca_aug_{rgb,ir}`` and the bike-merged 2-class ``dsert_dinopca_aug2_{rgb,ir}`` /
 ``dsert_dinopca_augpt2_{rgb,ir}`` / ``dsert_dinopca_ft2_{rgb,ir}``, the last two initialised from ``det_rgb`` / ``det_ir``;
-2026-12-11). Layout::
+2026-12-11; and ``dsert_dinopca_ft2clean_{rgb,ir}``, ft2 without the blank snow sequences, 2026-12-15). Layout::
 
     $IRWM_CKPT_ROOT/detection/frozen/<name>/
     ├── head.pt     # DINODetector state_dict (keys "detr.*"), fp32 master weights of 16-mixed training
@@ -48,8 +48,9 @@ KAIST_VARIANTS: tuple[str, ...] = ("", "_aug", "_augpt", "_aug100", "_augpt100")
 CMHT_BACKBONES: tuple[str, ...] = ("dinopca",)
 CMHT_VARIANTS: tuple[str, ...] = ("",)  # the 2026-11-27 KAIST baseline recipe (user, 2026-12-07)
 DSERT_BACKBONES: tuple[str, ...] = ("dinopca",)
-DSERT_VARIANTS: tuple[str, ...] = ("", "_aug", "_aug2", "_augpt2", "_ft2")  # KAIST baseline recipe (2026-12-10), + KAIST augreg,
-# + bike merged into pedestrian (2 classes), from scratch / from the FLIR v2 heads / FLIR fine-tune (2026-12-11)
+DSERT_VARIANTS: tuple[str, ...] = ("", "_aug", "_aug2", "_augpt2", "_ft2", "_ft2clean")  # KAIST baseline recipe (2026-12-10), + KAIST augreg,
+# + bike merged into pedestrian (2 classes), from scratch / from the FLIR v2 heads / FLIR fine-tune (2026-12-11),
+# + the FLIR fine-tune without the blank snow sequences (2026-12-15)
 _SUFFIX_MODALITY: dict[str, str] = {"rgb": "rgb", "ir": "thermal"}
 FROZEN_NAMES: tuple[str, ...] = ("det_rgb", "det_ir") + tuple(
     f"aligned_{b}_{m}" for b in ALIGNED_BACKBONES for m in _SUFFIX_MODALITY) + tuple(
