@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from irwm.detection.coco_val import coco_map
-from irwm.eval.tide import ERROR_TYPES, box_iou, tide
+from irwm.eval.tide import ERROR_TYPES, box_iou, tide, tide_errors
 
 PERSON, CAR = 1, 2
 CATS = [{"id": PERSON, "name": "person"}, {"id": CAR, "name": "car"}]
@@ -161,3 +161,40 @@ def test_oracles_are_consistent_on_random_data(seed):
     # each FP oracle alone gains no more than suppressing all FPs plus fixing what it relabels or snaps
     assert r.delta["FP"] >= max(r.delta[t] for t in ("Dupe", "Bkg", "Both")) - 1e-9
     assert not math.isnan(r.ap50)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_tide_errors_agrees_with_tide_counts(seed):
+    gt, dets = random_case(seed + 20)
+    r = tide(gt, dets)
+    e = tide_errors(gt, dets)
+    d, g = e["detections"], e["gt"]
+    assert len(d["type"]) == len(dets)  # < 100 dets per image and class: nothing truncated
+    for t in ERROR_TYPES[:-1] + ("TP",):
+        assert int(np.sum(d["type"] == t)) == r.counts[t], t
+        if t != "TP":
+            for c in (PERSON, CAR):
+                assert int(np.sum((d["type"] == t) & (d["category_id"] == c))) == r.counts_per_class[t].get(c, 0)
+    assert int(np.sum(g["type"] == "Miss")) == r.counts["Miss"]
+    assert int(np.sum(g["type"] == "TP")) == r.counts["TP"]
+    assert int(np.sum(~g["crowd"])) == r.counts["GT"]
+    # the rows carry the input boxes and scores
+    s = sorted((x["image_id"], x["category_id"], x["score"], tuple(x["bbox"])) for x in dets)
+    s2 = sorted(zip(d["image_id"].tolist(), d["category_id"].tolist(), d["score"].tolist(), map(tuple, d["bbox"].tolist())))
+    assert s == s2
+
+
+def test_tide_errors_labels_each_type():
+    gt = make_gt({1: [(CAR, BOX), (CAR, [300, 300, 200, 150])]}, crowd={2})
+    e = tide_errors(gt, [det(1, CAR, BOX, 0.9), det(1, CAR, BOX, 0.5), det(1, CAR, [10, 400, 40, 40], 0.4),
+                         det(1, CAR, [320, 320, 60, 60], 0.3)])
+    assert e["detections"]["type"].tolist() == ["TP", "Dupe", "Bkg", "Ignored"]
+    assert e["gt"]["type"].tolist() == ["TP", "Crowd"]
+
+
+def test_tide_errors_index_points_at_the_input_detection():
+    gt, dets = random_case(30)
+    d = tide_errors(gt, dets)["detections"]
+    for k, i, s in zip(d["index"], d["image_id"], d["score"]):
+        assert dets[k]["image_id"] == i and dets[k]["score"] == s
+    assert len(set(d["index"].tolist())) == len(d["index"])

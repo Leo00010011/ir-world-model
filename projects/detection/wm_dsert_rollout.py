@@ -1,5 +1,17 @@
 """DINO-Foresight roll-outs on DSERT-RoLL test clips (2026-12-14): L1 maps + detections at horizons 1, 2 and 3.
 
+**2026-12-16 (user): z-scored feature error, ft2clean heads.** Before the roll-outs, each camera's job encodes every
+frame of the ``dsert_v1`` test split once and accumulates the per-channel mean and std of the real DINOv2+PCA features
+(1152 channels, over all tokens of all frames; ``irwm.features.channel_stats``). Saved as
+``feature_stats_<camera>.npz``, with per-sequence sums so any subset of sequences can be re-pooled offline. The
+prediction, copy-last and oracle are z-scored with the camera's statistics, ``z(x) = (x - mean) / std``, and the
+L1 / cosine against the z-scored oracle are stored next to the raw ones (``l1z_*``, ``cosz_*``, ``l1zmap_*``). The
+mean cancels in the L1 (``|z(x) - z(r)| = |x - r| / std``), not in the cosine. ``l1z_mean`` is the z-scored L1 of
+predicting the channel mean (= mean ``|z(real)|``), a scale reference. ``l1ch_*`` ``[N, 1152]`` is the raw L1 per
+channel (mean over tokens), so ``l1z`` can be recomputed offline under other statistics:
+``(l1ch / std).mean(1)``. The heads are ``dsert_dinopca_ft2clean_{rgb,ir}`` (bike = ignore region, ``bike: ignore``),
+and outputs go to ``<encoder_tag>/<tag>/`` (``tag: ft2clean``) so the earlier ft2 run is not overwritten.
+
 The KAIST multi-step protocol (``wm_kaist.py`` horizon 1, ``wm_kaist_rollout.py`` horizons 2-3) ported to DSERT-RoLL,
 all horizons in one job. Design (user, 2026-12-14):
 
@@ -17,10 +29,9 @@ all horizons in one job. Design (user, 2026-12-14):
   Variants at ``T``: **real** = encoder features of ``T`` (oracle, the same for every horizon); **pred** = the last
   forecast; **copy_last** = the newest real context frame ``T - hs``. Each of the 7 frames ``T-12 … T`` is encoded
   once per clip and camera and shared by the horizons (6 forecasts per clip).
-- **Heads**: ``dsert_dinopca_ft2_rgb`` on rgb, ``dsert_dinopca_ft2_ir`` on thermal (frozen exports, cluster only):
-  2-class vehicle / pedestrian with bike merged into pedestrian, so the GT split is loaded with ``merge_bike=True``.
-  The flag is derived from the heads' ``num_classes`` (2 → merged, 3 → vehicle / pedestrian / bike), as KAIST's
-  ``merge_cyclist``. Frames: common field of view, 560×448 (``DsertSplit`` reader) → ``native`` policy (identity)
+- **Heads** (2026-12-14 run): ``dsert_dinopca_ft2_rgb`` on rgb, ``dsert_dinopca_ft2_ir`` on thermal (frozen exports,
+  cluster only): 2-class vehicle / pedestrian. 2-class heads need ``bike``: ``merge`` (bike boxes are pedestrians,
+  ft2) or ``ignore`` (bike boxes are ignore regions, ft2clean); 3-class heads keep bike as a class. Frames: common field of view, 560×448 (``DsertSplit`` reader) → ``native`` policy (identity)
   → frozen DINOv2-Reg + PCA (the heads' shared encoder) → 32×40 tokens, the same preprocessing as ``train_dsert.py``.
 - **One camera per process** on the cluster: ``slurm/wm_dsert_rollout.sh`` submits one job per camera
   (``cameras=rgb`` / ``cameras=thermal``), each staging only its camera. A local run may list both cameras; they
@@ -29,7 +40,8 @@ all horizons in one job. Design (user, 2026-12-14):
 
 Saved per camera and horizon (write-once; ``overwrite=true`` replaces)::
 
-    $IRWM_OUTPUT_ROOT/worldmodel/dsert/<clip_set>/<wm_tag>/<encoder_tag>/
+    $IRWM_OUTPUT_ROOT/worldmodel/dsert/<clip_set>/<wm_tag>/<encoder_tag>[/<tag>]/
+        feature_stats_<camera>.npz                        # per-channel stats of real test features (see STATS)
         h<h>/<camera>_l1maps.npz                          # see MAPS
         h<h>/detections/<head>/<camera>_<variant>.json.gz  # irwm.detection.inference.save_detections format
         wm_dsert_rollout_<camera>.json                    # provenance, wm info, GPU, SLURM job, timing, summary per
@@ -39,7 +51,14 @@ MAPS (``np.load``), the keys of ``wm_kaist`` with ``time_of_day`` replaced by ``
 ``l1map_pred`` / ``l1map_copy_last`` float32 ``[N, H', W']`` (mean over the 1152 PCA channels of ``|x - real|``);
 per-clip ``{l1,smoothl1,cos}_{pred,copy_last}`` ``[N]``; ``ref_loss [N]`` (reference SmoothL1 of the last roll-out
 step of the clip's batch); ``clip_id [N]``; ``image_ids [N, 5]`` (the horizon's 4 real context frames + ``T``);
-``horizon`` (scalar); ``weather`` / ``light`` / ``sequence`` ``[N]`` (str).
+``horizon`` (scalar); ``weather`` / ``light`` / ``sequence`` ``[N]`` (str). Since 2026-12-16 also ``l1zmap_pred`` /
+``l1zmap_copy_last`` ``[N, H', W']``, per-clip ``{l1z,cosz}_{pred,copy_last}`` and ``l1z_mean`` ``[N]``, and
+``l1ch_pred`` / ``l1ch_copy_last`` float32 ``[N, C]``.
+
+STATS (``np.load``): ``mean`` / ``std`` float64 ``[C]`` (pooled over ``groups[group_used]``), ``n_tokens``,
+``n_frames``; ``groups`` ``[S]`` (sequence names), ``group_used`` ``[S]`` (bool), ``group_tokens`` / ``group_frames``
+``[S]``, ``group_sum`` / ``group_sumsq`` float64 ``[S, C]``; ``camera``, ``split``. Re-pool a subset with
+``irwm.features.channel_stats.pool(group_tokens, group_sum, group_sumsq, keep)``.
 
 Detections: COCO results in common-FOV frame px (560×448, ≤ 300 per frame, no threshold), ``image_id`` = the
 target. Score against ``DsertSplit.load(camera, "test", merge_bike=<num_classes == 2>)
@@ -62,6 +81,7 @@ import hydra
 import numpy as np
 import torch
 from hydra.core.hydra_config import HydraConfig
+from irwm.features.channel_stats import ChannelStats, save_stats, zscore_metrics
 from irwm.utils.paths import load_env
 from irwm.utils.tracking import git_info
 from omegaconf import DictConfig, OmegaConf
@@ -75,7 +95,10 @@ load_env()
 
 CAMERAS = ("rgb", "thermal")
 ROW_KEYS = ("l1_pred", "l1_copy_last", "l1_map_pred", "l1_map_copy_last", "smoothl1_pred", "smoothl1_copy_last",
-            "cos_pred", "cos_copy_last", "ref_loss")
+            "cos_pred", "cos_copy_last", "ref_loss",
+            "l1z_pred", "l1z_copy_last", "l1zmap_pred", "l1zmap_copy_last", "cosz_pred", "cosz_copy_last", "l1z_mean",
+            "l1ch_pred", "l1ch_copy_last")
+BIKE_MODES = ("merge", "ignore")  # 2-class heads: bike boxes are pedestrians (ft2) or ignore regions (ft2clean)
 
 
 def selected_cameras(cfg: DictConfig) -> list[str]:
@@ -98,8 +121,8 @@ def check_horizons(horizons: Sequence[int]) -> list[int]:
 def plan(cfg: DictConfig) -> dict:
     """Validate cameras / heads / variants / horizons before any data or weights are loaded.
 
-    Returns ``{"encoder", "image_size", "precision", "num_classes", "merge_bike", "heads": {camera: [heads]},
-    "variants", "horizons"}`` for the selected cameras only (the other camera's heads are never touched).
+    Returns ``{"encoder", "image_size", "precision", "num_classes", "bike", "merge_bike", "ignore_bike",
+    "heads": {camera: [heads]}, "variants", "horizons"}`` for the selected cameras only (the other camera's heads are never touched).
     """
     from irwm.detection.frozen import frozen_meta
     from irwm.detection.inference import check_same_dataset, shared_encoder_meta
@@ -124,14 +147,20 @@ def plan(cfg: DictConfig) -> dict:
     if len(set(n_cls.values())) != 1 or next(iter(n_cls.values())) not in (2, 3):
         raise ValueError(f"heads must all be 2-class (bike merged) or all 3-class: {n_cls}")
     k = next(iter(n_cls.values()))
-    return {**shared, "num_classes": k, "merge_bike": k == 2, "heads": heads, "variants": variants,
-            "horizons": horizons}
+    bike = cfg.get("bike")
+    if k == 2 and bike not in BIKE_MODES:
+        raise ValueError(f"2-class heads need bike in {BIKE_MODES} (how their training treated bike boxes), got {bike}")
+    bike = bike if k == 2 else "class"
+    return {**shared, "num_classes": k, "bike": bike, "merge_bike": bike == "merge", "ignore_bike": bike == "ignore",
+            "heads": heads, "variants": variants, "horizons": horizons}
 
 
 def output_paths(out_dir: Path, camera: str, heads: Sequence[str], horizons: Sequence[int],
                  variants: Sequence[str]) -> dict:
-    """Every file one camera writes: ``{"maps": {h: path}, "dets": {(h, head, variant): path}, "json": path}``."""
-    return {"maps": {h: out_dir / f"h{h}" / f"{camera}_l1maps.npz" for h in horizons},
+    """Every file one camera writes: ``{"maps": {h: path}, "dets": {(h, head, variant): path}, "json": path,
+    "stats": path}``."""
+    return {"stats": out_dir / f"feature_stats_{camera}.npz",
+            "maps": {h: out_dir / f"h{h}" / f"{camera}_l1maps.npz" for h in horizons},
             "dets": {(h, hd, v): out_dir / f"h{h}" / "detections" / hd / f"{camera}_{v}.json.gz"
                      for h in horizons for hd in heads for v in variants},
             "json": out_dir / f"wm_dsert_rollout_{camera}.json"}
@@ -182,6 +211,41 @@ class RolloutFrames(Dataset):
         return {"images": torch.stack(xs), "geometry": geom, "clip_id": c.clip_id}
 
 
+class StatsFrames(Dataset):
+    """Item ``i`` → ``{"image": float32 [3, H, W], "sequence"}`` for the ``i``-th of ``records``, preprocessed exactly
+    as :class:`RolloutFrames`."""
+
+    def __init__(self, records: Sequence, split, policy: str) -> None:
+        from irwm.features.preprocess import Preprocess
+
+        self.records = list(records)
+        self.images = split.image_dataset()
+        self.pos = {r.image_id: k for k, r in enumerate(split.records)}
+        self.pre = Preprocess(policy, split.modality)  # type: ignore[arg-type]
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, i: int) -> dict:
+        r = self.records[i]
+        x, _ = self.pre(self.images[self.pos[r.image_id]]["image"])
+        return {"image": x, "sequence": r.sequence}
+
+
+def stats_records(split, exclude: Sequence[str], max_frames: int | None) -> list:
+    """Records of ``split`` the statistics are pooled over: sequences in ``exclude`` dropped, then (smoke runs) the
+    first ``max_frames``."""
+    unknown = sorted(set(exclude) - {r.sequence for r in split.records})
+    if unknown:
+        raise ValueError(f"zscore.exclude_sequences not in the {split.modality} {split.split} split: {unknown}")
+    recs = [r for r in split.records if r.sequence not in set(exclude)]
+    return recs if max_frames is None else recs[: int(max_frames)]
+
+
+def _collate_stats(items: list[dict]) -> dict:
+    return {"images": torch.stack([it["image"] for it in items]), "sequences": [it["sequence"] for it in items]}
+
+
 def _collate(items: list[dict]) -> dict:
     return {"images": torch.stack([it["images"] for it in items]),
             "geometries": [it["geometry"] for it in items], "clip_ids": [it["clip_id"] for it in items]}
@@ -209,9 +273,11 @@ def main(cfg: DictConfig) -> None:
     image_size = tuple(p["image_size"])
     out_dir = (output_root() / "worldmodel" / "dsert" / run_name(clip_set.name, cfg.max_clips) / wm_tag(image_size)
                / encoder_tag(p["encoder"]["policy"]))
+    if cfg.get("tag"):
+        out_dir = out_dir / str(cfg.tag)
     paths = {m: output_paths(out_dir, m, hs, horizons, p["variants"]) for m, hs in p["heads"].items()}
-    existing = [str(q) for ps in paths.values() for q in [*ps["maps"].values(), *ps["dets"].values(), ps["json"]]
-                if q.exists()]
+    existing = [str(q) for ps in paths.values()
+                for q in [ps["stats"], *ps["maps"].values(), *ps["dets"].values(), ps["json"]] if q.exists()]
     if existing and not cfg.overwrite:
         sys.exit(f"outputs exist (pass overwrite=true to replace): {existing[:4]}{' ...' if len(existing) > 4 else ''}")
     if cfg.device.startswith("cuda") and not torch.cuda.is_available():
@@ -236,7 +302,7 @@ def main(cfg: DictConfig) -> None:
     pos = {o: k for k, o in enumerate(lay["encode"])}  # offset -> index in the encoded stack
     t_load = time.perf_counter() - t_start
     print(f"[wm_dsert_rollout] {len(clips)} clips of {clip_set.name}, cameras {list(p['heads'])}, horizons {horizons}, "
-          f"offsets encoded {lay['encode']}, heads {p['heads']}, merge_bike {p['merge_bike']}, load {t_load:.0f} s",
+          f"offsets encoded {lay['encode']}, heads {p['heads']}, bike {p['bike']}, load {t_load:.0f} s",
           flush=True)
 
     def sync() -> float:
@@ -253,8 +319,36 @@ def main(cfg: DictConfig) -> None:
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         detectors = {hd: load_frozen_detector(hd, device=device) for hd in cam_heads}
-        full = DsertSplit.load(cam, "test", merge_bike=p["merge_bike"])  # context frames are looked up here
+        full = DsertSplit.load(cam, "test", merge_bike=p["merge_bike"],  # context frames are looked up here
+                               ignore_bike=p["ignore_bike"])
         split = full.subset(targets_all)  # GT frames of the detections files
+
+        # ---- pass 1: per-channel mean / std of the real features of the camera's test frames
+        t0 = time.perf_counter()
+        exclude = list(cfg.zscore.exclude_sequences or [])
+        recs = stats_records(full, exclude, cfg.zscore.max_frames)
+        seqs = sorted({r.sequence for r in full.records})
+        stats = None
+        with torch.no_grad():
+            for batch in DataLoader(StatsFrames(recs, full, p["encoder"]["policy"]), batch_size=cfg.zscore.batch_size,
+                                    shuffle=False, num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
+                                    collate_fn=_collate_stats):
+                f = encoder.encode_pca(batch["images"].to(device, non_blocking=True))
+                stats = stats or ChannelStats(seqs, f.shape[-1])
+                stats.update(f, batch["sequences"])
+        if stats is None:
+            raise RuntimeError(f"{cam}: no test frames left for the feature statistics")
+        st = stats.arrays()
+        used = st["group_frames"] > 0
+        save_stats(paths[cam]["stats"], st, group_used=used, camera=cam, split="test",
+                   split_set=clip_set.split_set, excluded_sequences=np.array(exclude, dtype=str))
+        z_mean = torch.as_tensor(st["mean"], dtype=torch.float32, device=device)
+        z_std = torch.as_tensor(st["std"], dtype=torch.float32, device=device)
+        t_stats = time.perf_counter() - t0
+        print(f"[wm_dsert_rollout] {cam}: feature stats over {int(st['n_frames'])} frames / {int(used.sum())} "
+              f"sequences, std median {np.median(st['std']):.4f} (min {st['std'].min():.4f}, max {st['std'].max():.4f}), "
+              f"{t_stats:.0f} s", flush=True)
+
         loader = DataLoader(RolloutFrames(clips, clip_set.stride, lay["encode"], full, p["encoder"]["policy"]),
                             batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers,
                             pin_memory=device.type == "cuda", collate_fn=_collate)
@@ -284,6 +378,12 @@ def main(cfg: DictConfig) -> None:
                         rows[h][f"l1_map_{name}"].append(m["map"].cpu().numpy().astype(np.float32))
                         for k in ("l1", "smoothl1", "cos"):
                             rows[h][f"{k}_{name}"].append(m[k].cpu().numpy().astype(np.float64))
+                        z = zscore_metrics(x.float(), real.float(), z_mean, z_std)
+                        rows[h][f"l1zmap_{name}"].append(z["map"].cpu().numpy().astype(np.float32))
+                        rows[h][f"l1ch_{name}"].append(z["l1ch"].cpu().numpy().astype(np.float32))
+                        rows[h][f"l1z_{name}"].append(z["l1"].cpu().numpy().astype(np.float64))
+                        rows[h][f"cosz_{name}"].append(z["cos"].cpu().numpy().astype(np.float64))
+                    rows[h]["l1z_mean"].append(z["l1_mean"].cpu().numpy().astype(np.float64))
                     rows[h]["ref_loss"].append(np.full(b, ref_loss))
                     var_feats = {"real": real, "pred": pred, "copy_last": last}
                     for v in p["variants"]:
@@ -325,7 +425,8 @@ def main(cfg: DictConfig) -> None:
             summary[f"h{h}"] = summarise(arrs, weather, light)
             s = summary[f"h{h}"]["all"]
             print(f"[wm_dsert_rollout] {cam} h{h}: L1 pred {s['l1_pred']:.4f} vs copy-last {s['l1_copy_last']:.4f}, "
-                  f"cos {s['cos_pred']:.4f} vs {s['cos_copy_last']:.4f}", flush=True)
+                  f"cos {s['cos_pred']:.4f} vs {s['cos_copy_last']:.4f}; z-L1 pred {s['l1z_pred']:.4f} vs copy-last "
+                  f"{s['l1z_copy_last']:.4f} (channel mean {s['l1z_mean']:.4f})", flush=True)
 
         cuda = device.type == "cuda"
         wall = time.perf_counter() - t_cam
@@ -333,7 +434,12 @@ def main(cfg: DictConfig) -> None:
             "dataset": "dsert", "camera": cam, "clip_set": clip_set.name, "n_clips": len(clips),
             "split_set": clip_set.split_set, "stride": clip_set.stride, "step_s": clip_set.stride / 10,
             "horizons": horizons, "context_offsets": {f"h{h}": o for h, o in lay["ctx"].items()},
-            "encoded_offsets": lay["encode"], "merge_bike": p["merge_bike"], "num_classes": p["num_classes"],
+            "encoded_offsets": lay["encode"], "bike": p["bike"], "merge_bike": p["merge_bike"],
+            "ignore_bike": p["ignore_bike"], "num_classes": p["num_classes"],
+            "zscore": {"stats": paths[cam]["stats"].relative_to(output_root()).as_posix(), "split": "test",
+                       "n_frames": int(st["n_frames"]), "n_sequences": int(used.sum()), "excluded_sequences": exclude,
+                       "max_frames": cfg.zscore.max_frames, "std_median": float(np.median(st["std"])),
+                       "std_min": float(st["std"].min()), "std_max": float(st["std"].max())},
             "class_names": list(split.class_names), "variants": p["variants"], "heads": cam_heads,
             "head_meta": {hd: {k: frozen_meta(hd).get(k) for k in ("modality", "head_sha256", "source_ckpt", "epoch",
                                                                    "dataset")} for hd in cam_heads},
@@ -342,8 +448,8 @@ def main(cfg: DictConfig) -> None:
             "world_model": {k: wm_info[k] for k in ("wm_tag", "ckpt", "ckpt_sha256", "pca_sha256", "grid",
                                                     "beta_smoothl1", "args_diff", "missing_keys", "unexpected_keys",
                                                     "hub_version")},
-            "wm_autocast": cfg.wm_autocast, "msda": msda, "files": files, "summary": summary,
-            "timing": {"load_s": t_load, "encode_s": t_enc, "wm_s": t_wm, "heads_s": t_det, "wall_s": wall,
+            "wm_autocast": cfg.wm_autocast, "msda": msda, "files": files, "summary": summary, "tag": cfg.get("tag"),
+            "timing": {"load_s": t_load, "stats_s": t_stats, "encode_s": t_enc, "wm_s": t_wm, "heads_s": t_det, "wall_s": wall,
                        "total_wall_s": time.perf_counter() - t_start, "n_clips": len(clip_ids),
                        "n_frames_encoded": len(clip_ids) * len(lay["encode"]),
                        "n_forecasts": len(clip_ids) * sum(horizons)},

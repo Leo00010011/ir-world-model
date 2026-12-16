@@ -149,8 +149,10 @@ class TestPlan:
         cfg = _cfg()
         assert cfg.clip_set == DEFAULT_DSERT_CLIP_SET and list(cfg.horizons) == [1, 2, 3]
         assert list(cfg.cameras) == ["rgb", "thermal"] and list(cfg.variants) == ["real", "pred", "copy_last"]
-        assert list(cfg.heads.rgb) == ["dsert_dinopca_ft2_rgb"] and list(cfg.heads.thermal) == ["dsert_dinopca_ft2_ir"]
-        assert cfg.project == "worldmodel"
+        assert list(cfg.heads.rgb) == ["dsert_dinopca_ft2clean_rgb"]
+        assert list(cfg.heads.thermal) == ["dsert_dinopca_ft2clean_ir"]
+        assert cfg.bike == "ignore" and cfg.tag == "ft2clean" and cfg.project == "worldmodel"
+        assert cfg.zscore.max_frames is None and list(cfg.zscore.exclude_sequences) == []
 
     def test_cameras(self, irwm_env):
         mod = _entry()
@@ -169,21 +171,27 @@ class TestPlan:
         monkeypatch.setattr(inf, "frozen_meta", lambda name: metas[name])
         mod = _entry()
         metas.update(dsert_dinopca_ft2_rgb=_meta(), dsert_dinopca_ft2_ir=_meta())
-        p = mod.plan(_cfg(["cameras=thermal"]))
+        ft2 = ["heads.rgb=[dsert_dinopca_ft2_rgb]", "heads.thermal=[dsert_dinopca_ft2_ir]"]
+        p = mod.plan(_cfg(["cameras=thermal", "bike=merge", *ft2]))
         assert p["heads"] == {"thermal": ["dsert_dinopca_ft2_ir"]} and p["merge_bike"] and p["num_classes"] == 2
-        assert p["horizons"] == [1, 2, 3]
+        assert p["horizons"] == [1, 2, 3] and p["bike"] == "merge" and not p["ignore_bike"]
+        p = mod.plan(_cfg(["cameras=thermal", *ft2]))  # default bike: ignore (ft2clean convention)
+        assert p["ignore_bike"] and not p["merge_bike"]
+        with pytest.raises(ValueError, match="bike"):
+            mod.plan(_cfg(["cameras=thermal", "bike=null", *ft2]))
         metas["dsert_dinopca_ft2_ir"] = _meta(3)
-        assert not mod.plan(_cfg(["cameras=thermal"]))["merge_bike"]
+        p = mod.plan(_cfg(["cameras=thermal", "bike=null", *ft2]))  # 3-class: bike is a class, bike setting unused
+        assert p["bike"] == "class" and not p["merge_bike"] and not p["ignore_bike"]
         with pytest.raises(ValueError, match="2-class"):
-            mod.plan(_cfg())  # 2-class rgb + 3-class thermal
+            mod.plan(_cfg(ft2))  # 2-class rgb + 3-class thermal
         metas["dsert_dinopca_ft2_ir"] = _meta(dataset="kaist")
         with pytest.raises(ValueError, match="cannot be scored"):
-            mod.plan(_cfg(["cameras=thermal"]))
+            mod.plan(_cfg(["cameras=thermal", *ft2]))
         metas["dsert_dinopca_ft2_ir"] = _meta()
         with pytest.raises(ValueError, match="no heads"):
             mod.plan(_cfg(["cameras=thermal", "heads.thermal=[]"]))
         with pytest.raises(ValueError, match="variants"):
-            mod.plan(_cfg(["variants=[real,future]"]))
+            mod.plan(_cfg(["variants=[real,future]", *ft2]))
 
     def test_output_paths_never_shared(self, tmp_path):
         mod = _entry()
@@ -193,6 +201,7 @@ class TestPlan:
         files = {c: [*p["maps"].values(), *p["dets"].values(), p["json"]] for c, p in (("rgb", rgb), ("th", th))}
         assert not set(files["rgb"]) & set(files["th"])
         assert len(files["rgb"]) == 3 + 9 + 1
+        assert rgb["stats"] == tmp_path / "feature_stats_rgb.npz" and th["stats"] != rgb["stats"]
         assert rgb["maps"][2] == tmp_path / "h2" / "rgb_l1maps.npz"
         assert th["dets"][3, "dsert_dinopca_ft2_ir", "copy_last"] == \
             tmp_path / "h3" / "detections" / "dsert_dinopca_ft2_ir" / "thermal_copy_last.json.gz"
@@ -225,7 +234,7 @@ class TestLauncher:
         for line, cam in zip(lines, ("rgb", "thermal")):
             assert line.startswith(f"[dry-run {cam}]") and f"IRWM_STAGE_DSERT_MODALITIES={cam}" in line
             assert "IRWM_STAGE_DATASETS=dsert-roll" in line and f"cameras={cam} " in line
-            assert "projects/detection/wm_dsert_rollout.py" in line and "--time=120" in line and "max_clips=4" in line
+            assert "projects/detection/wm_dsert_rollout.py" in line and "--time=150" in line and "max_clips=4" in line
             assert f"--job-name=irwm-wm_dsert_rollout-{cam}" in line
         assert res.stdout.rstrip().splitlines()[-2:] == ["rgb (dry-run)", "thermal (dry-run)"]
 
@@ -270,8 +279,15 @@ class TestMainStubbed:
         base = ["device=cpu", "num_workers=0", "batch_size=1", "msda=pytorch", "cluster.num_workers=0"]
 
         mod.main.__wrapped__(_cfg([*base, "cameras=rgb"]))
-        out = next((irwm_env["output"]).glob("worldmodel/dsert/dsert_test_s2_c4h3/*/*"))
-        assert sorted(p.name for p in out.iterdir()) == ["h1", "h2", "h3", "wm_dsert_rollout_rgb.json"]
+        out = next((irwm_env["output"]).glob("worldmodel/dsert/dsert_test_s2_c4h3/*/*/ft2clean"))
+        assert sorted(p.name for p in out.iterdir()) == ["feature_stats_rgb.npz", "h1", "h2", "h3",
+                                                         "wm_dsert_rollout_rgb.json"]
+        st = np.load(out / "feature_stats_rgb.npz")
+        assert st["groups"].tolist() == [SEQ_A, SEQ_B] and st["group_frames"].tolist() == [20, 13]
+        assert int(st["n_frames"]) == 33 and int(st["n_tokens"]) == 33 * 32 * 40 and st["group_used"].all()
+        # stub features of identical black frames: channel c == (normalised pixel mean) + c -> std 0 (clamped)
+        assert np.allclose(np.diff(st["mean"]), 1.0) and np.allclose(st["std"], 1e-6)
+        assert str(st["camera"]) == "rgb" and str(st["split"]) == "test"
         assert not list(out.rglob("thermal_*"))  # the rgb job writes nothing of the thermal camera
         for h in (1, 2, 3):
             maps = np.load(out / f"h{h}" / "rgb_l1maps.npz")
@@ -281,29 +297,44 @@ class TestMainStubbed:
             assert maps["l1map_pred"].shape == (2, 32, 40) and np.allclose(maps["l1_pred"], 0)  # black frames
             assert maps["weather"].tolist() == ["Clear", "Fog"] and maps["light"].tolist() == ["Normal", "Over_Expose"]
             assert maps["sequence"].tolist() == [SEQ_A, SEQ_B] and "time_of_day" not in maps
+            assert maps["l1zmap_pred"].shape == (2, 32, 40) and maps["l1ch_copy_last"].shape == (2, 8)
+            for k in ("l1z_pred", "l1z_copy_last", "l1z_mean"):  # fp32 rounding / the clamped 1e-6 std of the stub
+                assert np.allclose(maps[k], 0, atol=1e-2)
+            assert maps["cosz_pred"].shape == (2,)
             for v in ("real", "pred", "copy_last"):
-                d = load_detections(out / f"h{h}" / "detections" / "dsert_dinopca_ft2_rgb" / f"rgb_{v}.json.gz")
+                d = load_detections(out / f"h{h}" / "detections" / "dsert_dinopca_ft2clean_rgb" / f"rgb_{v}.json.gz")
                 assert d["dataset"] == "dsert" and d["modality"] == "rgb" and d["split"] == "test"
+                assert d["head"] == "dsert_dinopca_ft2clean_rgb"
                 assert [im["image_id"] for im in d["images"]] == [1012, 2012]
                 assert [x["image_id"] for x in d["detections"]] == [1012, 2012]
                 assert d["detections"][0]["bbox"] == pytest.approx([0.0, 0.0, 56.0, 112.0])  # native: identity
                 assert d["detections"][0]["category_id"] == 1
         res = json.loads((out / "wm_dsert_rollout_rgb.json").read_text())
-        assert res["camera"] == "rgb" and res["merge_bike"] and res["class_names"] == ["vehicle", "pedestrian"]
+        assert res["camera"] == "rgb" and res["ignore_bike"] and not res["merge_bike"] and res["bike"] == "ignore"
+        assert res["class_names"] == ["vehicle", "pedestrian"] and res["tag"] == "ft2clean"
+        assert res["zscore"]["n_frames"] == 33 and res["zscore"]["n_sequences"] == 2
+        assert res["zscore"]["stats"].endswith("ft2clean/feature_stats_rgb.npz")
+        assert "l1z_pred" in res["summary"]["h1"]["all"] and "l1ch_pred" not in res["summary"]["h1"]["all"]
         assert res["horizons"] == [1, 2, 3] and res["encoded_offsets"] == [6, 5, 4, 3, 2, 1, 0]
         assert res["summary"]["h3"]["weather=Fog"]["n_clips"] == 1 and res["timing"]["n_forecasts"] == 12
         assert (run_dir / "wm_dsert_rollout_rgb.json").is_file()
 
         mod.main.__wrapped__(_cfg([*base, "cameras=thermal"]))  # the other camera: no conflict with rgb's files
         assert (out / "wm_dsert_rollout_thermal.json").is_file()
-        d = load_detections(out / "h2" / "detections" / "dsert_dinopca_ft2_ir" / "thermal_pred.json.gz")
+        d = load_detections(out / "h2" / "detections" / "dsert_dinopca_ft2clean_ir" / "thermal_pred.json.gz")
         assert d["modality"] == "thermal" and d["n_images"] == 2
         with pytest.raises(SystemExit, match="outputs exist"):
             mod.main.__wrapped__(_cfg([*base, "cameras=rgb"]))
         mod.main.__wrapped__(_cfg([*base, "cameras=rgb", "overwrite=true"]))
 
-        mod.main.__wrapped__(_cfg([*base, "max_clips=1"]))  # smoke: both cameras in one process, own directory
-        smoke = next((irwm_env["output"]).glob("worldmodel/dsert/dsert_test_s2_c4h3-first1/*/*"))
+        mod.main.__wrapped__(_cfg([*base, "max_clips=1", "zscore.max_frames=5",  # smoke: both cameras, own dir
+                                   f"zscore.exclude_sequences=[{SEQ_B}]"]))
+        smoke = next((irwm_env["output"]).glob("worldmodel/dsert/dsert_test_s2_c4h3-first1/*/*/ft2clean"))
+        st = np.load(smoke / "feature_stats_thermal.npz")
+        assert st["group_frames"].tolist() == [5, 0] and st["group_used"].tolist() == [True, False]
+        assert st["excluded_sequences"].tolist() == [SEQ_B]
+        with pytest.raises(ValueError, match="exclude_sequences"):
+            mod.main.__wrapped__(_cfg([*base, "max_clips=1", "overwrite=true", "zscore.exclude_sequences=[Fog/x]"]))
         assert np.load(smoke / "h1" / "thermal_l1maps.npz")["clip_id"].tolist() == [0]
         assert {p.name for p in smoke.glob("*.json")} == {"wm_dsert_rollout_rgb.json", "wm_dsert_rollout_thermal.json"}
 
@@ -318,7 +349,7 @@ def test_committed_set_matches_dataset():
     cs = build_clip_set()
     assert cs == DsertClipSet.load()
     for cam in ("rgb", "thermal"):
-        split = DsertSplit.load(cam, "test", merge_bike=True)
+        split = DsertSplit.load(cam, "test", merge_bike=True)  # every visible box counts (bike too)
         assert all(len(r.boxes) > 0 for r in split.subset(cs.target_image_ids()).records)
         known = set(split.image_ids().tolist())
         assert all(i in known for c in cs for i in c.image_ids)
@@ -327,3 +358,45 @@ def test_committed_set_matches_dataset():
 def test_clip_is_frozen_dataclass():
     c = DsertClip(0, SEQ_A, "Clear", "Normal", (0, 2, 4, 6, 8, 10, 12), tuple(range(1000, 1013, 2)))
     assert c.target_frame == 12 and c.target_image_id == 1012
+
+
+class TestChannelStats:
+    def test_pooled_matches_numpy_and_regroups(self):
+        import torch
+        from irwm.features.channel_stats import ChannelStats, pool
+
+        g = torch.Generator().manual_seed(0)
+        a = torch.randn(3, 2, 4, 5, generator=g) * torch.tensor([1.0, 2, 3, 4, 5]) + 7
+        b = torch.randn(2, 2, 4, 5, generator=g) * 0.5 - 1
+        cs = ChannelStats(["A", "B", "C"], 5)
+        cs.update(a, ["A"] * 3)
+        cs.update(b, ["B", "B"])
+        st = cs.arrays()
+        ref = torch.cat([a, b]).reshape(-1, 5).double().numpy()
+        assert np.allclose(st["mean"], ref.mean(0)) and np.allclose(st["std"], ref.std(0))
+        assert st["group_frames"].tolist() == [3, 2, 0] and int(st["n_tokens"]) == 5 * 8
+        m, sd = pool(st["group_tokens"], st["group_sum"], st["group_sumsq"], keep=[True, False, False])
+        only_a = a.reshape(-1, 5).double().numpy()
+        assert np.allclose(m, only_a.mean(0)) and np.allclose(sd, only_a.std(0))
+        with pytest.raises(ValueError, match="no tokens"):
+            pool(st["group_tokens"], st["group_sum"], st["group_sumsq"], keep=[False, False, True])
+        with pytest.raises(ValueError):
+            cs.update(a, ["A"])
+
+    def test_zscore_metrics(self):
+        import torch
+        from irwm.features.channel_stats import zscore_metrics
+
+        g = torch.Generator().manual_seed(1)
+        x, r = torch.randn(2, 3, 4, 6, generator=g), torch.randn(2, 3, 4, 6, generator=g)
+        mean, std = torch.randn(6, generator=g), torch.rand(6, generator=g) + 0.5
+        z = zscore_metrics(x, r, mean, std)
+        # the mean cancels in the L1: |z(x) - z(r)| = |x - r| / std; l1ch re-normalises to the same number offline
+        assert torch.allclose(z["l1"], ((x - r).abs() / std).mean((1, 2, 3)), atol=1e-6)
+        assert torch.allclose(z["l1"], (z["l1ch"] / std).mean(1), atol=1e-6)
+        assert torch.allclose(z["map"].mean((1, 2)), z["l1"], atol=1e-6) and z["map"].shape == (2, 3, 4)
+        assert torch.allclose(z["l1_mean"], ((r - mean) / std).abs().mean((1, 2, 3)), atol=1e-6)
+        assert torch.allclose(zscore_metrics(r, r, mean, std)["cos"], torch.ones(2), atol=1e-6)
+        # the cosine is not invariant to the mean shift, unlike the L1
+        z0 = zscore_metrics(x, r, torch.zeros(6), std)
+        assert torch.allclose(z0["l1"], z["l1"], atol=1e-6) and not torch.allclose(z0["cos"], z["cos"])

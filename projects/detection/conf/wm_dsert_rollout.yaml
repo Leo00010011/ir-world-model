@@ -5,6 +5,8 @@
 # Launcher: slurm/wm_dsert_rollout.sh (one SLURM job per camera, each stages only its camera of dsert-roll):
 #   bash slurm/wm_dsert_rollout.sh ctcomp3
 #   bash slurm/wm_dsert_rollout.sh ctcomp3 --cameras thermal -- max_clips=16      # smoke
+# 2026-12-16: a first pass encodes every test frame of the camera and saves the per-channel mean / std of the real
+# features (feature_stats_<camera>.npz); pred / copy-last / oracle are z-scored with them for an extra L1 and cosine.
 # Outputs are write-once: a rerun stops before loading anything unless overwrite=true.
 defaults:
   - irwm_base
@@ -20,8 +22,14 @@ clip_set: dsert_test_s2_c4h3   # irwm/data/clip_sets (irwm.data.dsert_clips): ds
 cameras: [rgb, thermal]        # cameras run by this process (the launcher passes one: cameras=rgb | cameras=thermal)
 horizons: [1, 2, 3]            # roll-out steps to the target (<= the clip set's max_horizon)
 heads:                         # camera -> frozen DSERT heads run on that camera's features (all share one encoder)
-  rgb: [dsert_dinopca_ft2_rgb]   # 2-class (vehicle, pedestrian incl. bike) -> GT loaded with merge_bike=true
-  thermal: [dsert_dinopca_ft2_ir]
+  rgb: [dsert_dinopca_ft2clean_rgb]   # 2026-12-16: ft2clean (2-class vehicle / pedestrian, bike = ignore region)
+  thermal: [dsert_dinopca_ft2clean_ir] # the 2026-12-14 run used dsert_dinopca_ft2_{rgb,ir} with bike: merge
+bike: ignore                   # 2-class heads: merge (bike boxes = pedestrian, ft2) | ignore (ignore regions, ft2clean)
+tag: ft2clean                  # outputs under <encoder_tag>/<tag>/ (null: <encoder_tag>/, where the ft2 run lives)
+zscore:                        # 2026-12-16: per-channel stats of the camera's real test features -> z-scored L1 / cos
+  batch_size: 32               # frames per batch of the stats pass (encoder only)
+  exclude_sequences: []        # sequences left out of the pooled stats (per-sequence sums are saved for all others)
+  max_frames: null             # smoke runs only: first N test frames
 variants: [real, pred, copy_last]  # copy_last = newest real context frame, T - h*stride
 batch_size: 8              # clips per batch (x7 frames encoded); no output depends on it beyond fp16 noise
 num_workers: ${cluster.num_workers}

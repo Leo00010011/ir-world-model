@@ -80,7 +80,8 @@ dsert-roll/
 ```
 
 - **Thermal is not raw.** It is rectified and already tone-mapped to 8 bits (min 8, max 255 in a sample) at
-  480×384, not FLIR's 640×512 16-bit. The README says thermal is `.npz`, but the files are actually **`.png`**.
+  480×384, not the A65's native 640×512 at 14 bits. The README says thermal is `.npz`, but the files are actually
+  **`.png`**. The tone mapping and the resampling make it a very different image from FLIR v2's 8-bit thermal (§7b).
 - RGB and thermal are **not pixel-aligned, but close to it** (notebook §12). The two left cameras are almost
   coaxial: `Thermal_L.extrinsic` is a 0.47° rotation and a (2.5, −7.8, −1.4) cm translation (≈ 8 cm, mostly
   vertical). It maps RGB_L coordinates to thermal as `inv(extrinsic)`. **Trap (found in `dsert_counts.ipynb` §4):**
@@ -287,10 +288,76 @@ Mean grey level (± within-frame std), 3 frames per sequence (notebook §7):
 - **Low_Light**: RGB ≈ 28, thermal ≈ 132. RGB is nearly black and thermal is unaffected.
 - **Over_Expose**: RGB ≈ 222, washed out (fog). Thermal ≈ 113.
 - **Heavy rain**: RGB ≈ 38, thermal ≈ 120.
-- Thermal stays at ≈ 100–135 in every condition. It is tone-mapped per frame, so this is the contrast the encoder
-  sees, not scene temperature.
+- Thermal stays at ≈ 100–135 in every condition. That is the result of the adaptive tone mapping (§7b), not scene
+  temperature. What the encoder sees is the contrast after tone mapping.
 - Visual: in fog the RGB vehicle is barely visible until it is very close, while thermal shows it clearly
   (notebook §6, `Fog/2025_04_16_06_45_43`).
+
+## 7b. DSERT thermal is not the same image as FLIR v2 thermal (measured 2026-12-15)
+
+The detectors read FLIR v2's **8-bit JPEG** thermal, not its 16-bit `analyticsData` TIFFs (TechStack §4.1). Both
+datasets are therefore 8-bit, and the bit depth is not the difference. The difference is how each camera system maps
+the 14-bit radiometric counts to 8-bit grey, and how the frame is resampled.
+
+**Texture and contrast at the encoder input.** Each frame was cropped like the pipeline does (FLIR centre 5:4, DSERT
+common FOV, KAIST whole frame), resized to 560×448 with bicubic interpolation, and measured. 120 random frames per
+dataset (FLIR v2 thermal train, all of DSERT, KAIST lwir test sets 06–09). Medians:
+
+| Thermal | Noise (1.48·MAD of 3×3 high-pass) | Mean Sobel gradient | Local contrast (std in 15×15 px) | Global std |
+|---|---|---|---|---|
+| FLIR v2 train | 3.95 | 39.7 | 7.2 | 64 |
+| **DSERT** | **0.82** | **17.3** | **2.8** | **35** |
+| KAIST lwir | 0.66 | 14.8 | 2.6 | 26 |
+
+At native resolution (150–300 frames): FLIR v2 uses all 256 grey levels in the median frame (p99 − p1 = 225), with
+almost no clipping. DSERT uses 225 levels in the median frame (p99 − p1 = 163), and only 73 at the 5th percentile
+(p99 − p1 = 39, per-frame std 9–74 across the 5–95 % range).
+
+- **FLIR v2** uses FLIR's AGC with detail enhancement: crisp edges, visible sensor grain, and every frame stretched to
+  roughly 20–220.
+- **DSERT** is smooth and low in contrast, with about 2.3× less gradient and 2.5× less local contrast than FLIR v2, and
+  almost no grain. In texture it resembles KAIST lwir, not FLIR v2. Likely causes are the rectification resampling
+  (plus possible denoising) and a tone mapping with limited gain. They have not been separated.
+- **The tone mapping is an adaptive global mapping, not a per-frame full-range stretch.** In 10 random sequences, p1
+  and p99 drift by a median of 1 grey level per frame. In clear weather a sequence spans ≈ 15–250; in rain, fog and
+  snow it spans only ≈ 60–170, so the gain is limited when the scene's temperature span is small. A few clips show
+  adaptation jumps: the median grey level changes by up to 39 levels within a sequence (sampled every 2nd frame), while
+  in 5 FLIR video-test sequences it changes by ≤ 5.
+- **Resolution:** the DSERT common-FOV crop (467×354) is **upsampled** 1.2× to the encoder input, while FLIR's
+  640×512 is **downsampled** 0.875×. A DSERT token carries less sensor detail.
+- **Raw data:** DSERT releases no 16-bit thermal. FLIR v2 ships the 16-bit TIFF for every thermal frame (train 10,742,
+  val 1,144, video test 3,749).
+
+**Consequences.**
+1. Within DSERT, nothing changes: heads train and test on DSERT thermal, and RGB vs IR is a paired comparison.
+2. **"Thermal" is not one modality across datasets**; it is the sensor plus its processing. Differences in H1/H2 effect
+   sizes between FLIR v2 and DSERT can come from the tone mapping as well as from scenes and weather.
+3. **H5 confound:** H5 says DINO-Foresight forecasts low-texture thermal less well. DSERT thermal is much lower in
+   texture than FLIR v2, so a larger IR penalty on DSERT than on FLIR would be partly an image-processing effect.
+4. **R4 was checked on FLIR only.** FLIR thermal has std 0.236 (normalised std ≈ 1.04). DSERT has std ≈ 0.14, which is
+   ≈ 0.6 after ImageNet normalisation. DINOv2 gets a flatter input than the one R4 validated, and the Cityscapes PCA
+   (H3) may lose more on it.
+5. Heads cannot be transferred across datasets (the label spaces differ as well).
+6. **In bad weather the thermal problem is partly limited gain, not physics.** The narrow grey range in fog, rain and
+   snow lowers IR AP in exactly the conditions where thermal should help. Without raw data, sensor limits and tone
+   mapping cannot be separated.
+7. **Adaptation jumps** look like scene change to the world model and inflate the feature error of copy-last and of
+   the forecast in those clips.
+
+**Workarounds, cheapest first.**
+1. Compare cameras only within a dataset, with paired contrasts (already the protocol). Quote this table next to any
+   cross-dataset statement.
+2. **Use the difference to test H5:** FLIR v2 is the high-texture case, and KAIST and DSERT are the low-texture ones.
+   The clean version renders FLIR v2's 16-bit TIFFs twice, once with FLIR-like local enhancement and once with a
+   DSERT-like global mapping. The scenes are then identical and only the processing changes.
+3. Ablation: a DSERT thermal preprocessing switch (`none` vs CLAHE / local contrast enhancement tuned to FLIR's local
+   contrast), then retrain the IR head and rerun the rollouts. It restores contrast but not the lost detail, and it
+   amplifies artefacts.
+4. Per-dataset normalisation statistics for thermal (an R4 follow-up; departs from DINO-Foresight fidelity, so it needs
+   a spec entry).
+5. Ask the authors for raw or unrectified 14-bit thermal (outward contact; user decision).
+6. Flag clips whose median grey level jumps by more than ≈ 15 levels, and report world-model results with and without
+   them.
 
 ## 8. Fit with the project
 
@@ -319,8 +386,10 @@ Compared with CMHT (4 drives, IR label time shift, 1280×720 Logitech RGB):
    **by recording session or day** (§4b), keeping a weather / lighting mix. Note that the official train/test split
    already shares sessions. *Default chosen in `dsert_v1`: by sequence, stratified; see §13.4 for why.*
 4. Stationary sequences: keep, exclude, or report separately for the world-model evaluation?
-5. Is the 8-bit tone-mapped thermal acceptable as the IR input? It differs from FLIR v2's 8-bit export, and no raw
-   16-bit thermal is available in the release.
+5. Is the 8-bit tone-mapped thermal acceptable as the IR input? FLIR v2's input is also 8-bit, but DSERT's is
+   ≈ 2.5× lower in local contrast, smoother, adaptively tone-mapped and upsampled (§7b). No raw 16-bit thermal is in
+   the release. *Suggested: accept it, compare cameras within a dataset only, and use the FLIR-vs-DSERT texture gap as
+   an H5 test (§7b, workaround 2).*
 6. ~~Confirm the 2D boxes are projected 3D boxes.~~ Confirmed (§3). Still open: are loose, occlusion-blind boxes
    acceptable for detection AP, and should occluded objects become ignore regions?
 7. ~~Confirm which `Low_Light` sequences are actual night.~~ Done from sun elevation and checked visually (§4). The folder name is
@@ -376,8 +445,8 @@ Measured on all 21,679 frames before training (ad-hoc scripts, now reproduced by
 9. **Residual timing.** Each camera's boxes are projected at the LiDAR time stamp. The RGB-vs-thermal check (§5)
    rules out a lag of ≥ 1 frame, but a sub-frame lag of one camera to the LiDAR would shift that camera's boxes on
    fast turns. It is not measured, and probably small next to the loose cuboid boxes.
-10. **Thermal input is 8-bit, tone-mapped per frame, and upsampled** (467×354 native → 560×448), while RGB is
-    downsampled ≈ 2.8×. That difference is part of the modality, not an artefact to remove, but it should be stated
+10. **Thermal input is 8-bit, adaptively tone-mapped, low in contrast, and upsampled** (467×354 native → 560×448;
+    §7b), while RGB is downsampled ≈ 2.8×. That difference is part of the modality, not an artefact to remove, but it should be stated
     alongside any RGB-vs-IR result.
 11. **Some sequences have blank cameras (checked 2026-12-14 over all 190 sequences: byte-identical consecutive
     frames, per-frame contrast, frame-to-frame change, then by eye).** The LiDAR boxes are still there, so blank
