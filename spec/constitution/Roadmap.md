@@ -18,6 +18,10 @@ Status legend: ☐ todo · ◐ in progress · ✓ DONE · ⛔ blocked · ⏸ def
 
 > **2026-12-10 KAIST track recorded (retroactive):** between 2026-11-25 and 2026-12-10, H1 and H2 were tested on **KAIST-Paired** outside the spec workflow (no spec folders). That work is recorded here as **Phase 3K (K1–K7)**. K-numbers keep the F-numbering untouched. The first world-model result exists (K4): **H2 holds in its paired form, not its strict form** (Mission → H2 → Status). It gave rise to **H5** and **H6**, which K6 and K7 test. CMHT and DSERT-RoLL readers and training code exist (TechStack Component Registry), but they have no roadmap feature yet. F18 and F19 had in fact run on 2026-11-16 and are now marked done. **Next on the critical path:** K6 (CIs in the committed analysis) → K7 (decoupling on KAIST) → a second paired dataset for H2 (DSERT-RoLL). The FLIR v2 path F9–F13 stays as planned and is no longer the only route to H2.
 
+> **2026-12-16 DSERT track recorded (retroactive):** between 2026-12-10 and 2026-12-16, DSERT-RoLL became the **second paired world-model test set**, again outside the spec workflow. That work is recorded as **Phase 3D (D1–D5)**. K5 (KAIST h = 2–3) has also been analysed.
+> - **Result:** the paired H2 form at h = 1, its growth at night with lead time, and the divergence between L1 and AP **repeat on DSERT**. The strict form is still not observed. H6 no longer fits the multi-step results. See Mission → Change log 2026-12-16.
+> - **Next on the critical path:** K6 and its DSERT counterpart (D6: the bootstrap as a library function, and a seed check on both datasets) → K7 (decoupling: stride-1 test, box offsets) on KAIST and DSERT → D7 (re-score the DSERT roll-out with the `ft2clean` heads and one exclusion set).
+
 ---
 
 ## Phase 0: Foundations and gates
@@ -317,9 +321,9 @@ KAIST-Paired pairs the cameras (same frames, ids and motion, with boxes per came
 `projects/detection/wm_kaist.py` + `slurm/wm_kaist.sh`: per camera, each clip's 5 frames are encoded once. The same window gives **real** (oracle), **pred** (`dinof_highres`, zero-shot, 32×40) and **copy-last**; L1 maps and detections are saved (TechStack §4.4). Run: job 5541135, git `3d8e09b`, V100S, 570 s. Analysis: `notebooks/kaist/kaist_wm_results.ipynb` (AP, L1, L1 maps, per-frame L1 vs AP, TIDE), `kaist_l1_daynight.ipynb`, `kaist_l1_outliers.ipynb`.
 **Results (person AP, RGB / IR):** real 0.348 / 0.386; pred 0.251 / 0.252; copy-last 0.065 / 0.063. The forecast removes 23.6 % / 17.1 % of copy-last's L1. On high-motion clips (turns, bumps; 71 clips) the fraction of AP kept falls to 24 % / 17 %; on a stopped car (46 clips) it is 96 % / 96 %. **Verdict:** Mission → H2 → Status (paired form holds; strict form not observed).
 
-### K5 · Multi-step rollouts on KAIST ◐ code and tests ready, results not analysed
-`projects/detection/wm_kaist_rollout.py` + `slurm/wm_kaist_rollout.sh` (2026-12-03): horizons 2 and 3 (0.4 s, 0.6 s), autoregressive in PCA space. The target stays the labelled frame and the context starts earlier, so every horizon is scored on the same frames and GT (1,389 clips; the 11 whose context would start before frame 0 are skipped). Tests: `tests/test_wm_kaist_rollout.py`. Its outputs are not in `outputs/` yet.
-**Done when:** AP, L1 and the paired contrasts of K6 are reported for h = 1, 2, 3 on the common 1,389 clips, per camera and time of day.
+### K5 · Multi-step rollouts on KAIST ✓ DONE (2026-12-10, analysed by 2026-12-16)
+`projects/detection/wm_kaist_rollout.py` + `slurm/wm_kaist_rollout.sh` (2026-12-03): horizons 2 and 3 (0.4 s, 0.6 s), autoregressive in PCA space. The target stays the labelled frame and the context starts earlier, so every horizon is scored on the same frames and GT (1,389 clips; the 11 whose context would start before frame 0 are skipped). Tests: `tests/test_wm_kaist_rollout.py`. Run: job 5542479. Analysis: `notebooks/kaist/kaist_wm_rollout_results.ipynb` (2,000 video resamples).
+**Results (person):** IR keeps 65 / 30 / 13 % of oracle AP and RGB 72 / 38 / 18 % at h = 1 / 2 / 3. The DiD is +0.037 / +0.054 / +0.051, and every CI excludes 0. At night it grows (+0.047 → +0.142); by day it shrinks (+0.035 → +0.013, n.s.). Normalised L1 drifts equally in both cameras. **Verdict:** Mission → H2 / H3 status (2026-12-16).
 
 ### K6 · Statistics for the KAIST results ☐
 Turn the 2026-12-10 checks into committed analysis, so every KAIST claim carries an interval (Mission → Statistics rules):
@@ -341,6 +345,59 @@ Decide whether IR's extra loss is a modality-dependent forecasting error (H5) or
 
 **Done when:** each analysis reports IR vs RGB with K6's bootstrap, and H5 / H6 each get a verdict in Mission.
 **Depends on:** K4, K5, K6.
+**Scope added 2026-12-16:** run the same analyses on DSERT (vehicle class), so that each H5 verdict rests on two datasets. On DSERT the strict-IoU analyses must be read against R17.
+
+---
+
+## Phase 3D: DSERT-RoLL track (second paired world-model dataset). Recorded 2026-12-16
+
+DSERT-RoLL pairs the cameras like KAIST: the same 3D objects are projected into each camera. It has 55 usable test sequences instead of 16 videos, and more night and weather variety. It is the remedy for R14. D1–D5 were built without spec folders; their evidence is in the code docstrings, tests, `notebooks/dsert/` and `notebooks/kaist-dsert/`. D6 and D7 are new and go through `/create_specs`.
+
+### D1 · DSERT-RoLL readers, splits and data audit ✓ DONE (2026-12-10)
+- **Code:** `irwm.data.dsert` (safe `label.pkl` loading, common-FOV crop to 560×448, `merge_bike` / `ignore_bike`, `exclude_conditions`) and split set `dsert_v1`.
+- **Data audit:** `DSERT_DATASET.md`, `dsert_explore.ipynb`, `dsert_counts.ipynb`. The boxes are projected LiDAR cuboids, and the annotation range is a hard 70 m.
+- **Blank sequences:** `Heavy_Snow/2025_02_12_07_54_14` has frozen RGB (148 identical frames). The two `Heavy_Snow` test sequences show no scene in either camera, and `Light_Snow/2025_02_12_08_15_05` has saturated RGB. These 3 test sequences are excluded from camera comparisons.
+
+### D2 · DSERT detector heads ✓ DONE (2026-12-14; ft2clean 2026-12-15)
+- **Recipes:** `train_dsert.py` trained five: baseline, aug, augpt2, ft2 and ft2clean.
+- **Selection (`dsert_detector_selection.ipynb`):** **ft2** (FLIR v2 head, conservative fine-tune) is selected for both cameras. The FLIR initialisation is what helps. Training on DSERT mostly teaches the loose cuboid box style (AP75 rises while AP50 falls) and overfits from about epoch 1–5. The RGB head is kept at epoch 1 and the thermal head at epoch 5.
+- **ft2clean** (blank sequences removed, bike as an ignore region) is not shown to be better on val: every gain fits the change of val set.
+- **Missing reference:** the FLIR head with only its class layer remapped (epoch 0) has never been scored.
+
+### D3 · DSERT test evaluation (oracle, H1) ✓ DONE (2026-12-15)
+- **Code:** `infer_dsert.py` + `slurm/infer_dsert.sh` (jobs 5550845 / 5550846).
+- **Results (55 sequences, `dsert_test_eval.ipynb`):** mAP50 0.696 RGB vs 0.692 thermal, a tie. RGB is better by day and thermal at night.
+- **Background false positives (`dsert_bkg_errors.ipynb`, `dsert_bkg_range.ipynb`, `irwm.data.dsert_range`, `irwm.eval.ignore`):** thermal has more than RGB. About 40 % of the excess is far vehicles beyond the 70 m annotation range. About 60 % is within range and mostly pedestrian: a mix of unlabelled people and warm vertical structures.
+- **70 m filter:** it changes mAP50 by +0.004 (RGB) and +0.008 (thermal). Report it as a sensitivity only.
+
+### D4 · DSERT world-model roll-outs, h = 1–3 ✓ DONE (2026-12-14; ft2clean + z-scored L1 re-run 2026-12-16)
+- **Code:** `irwm.data.dsert_clips` (set `dsert_test_s2_c4h3`, 936 clips), `wm_dsert_rollout.py` + `slurm/wm_dsert_rollout.sh` (jobs 5550847 / 5550848, A100, ≈ 7.7 min each).
+- **Analysis:** `dsert_wm_rollout.ipynb`, plus `dsert_wm_l1_videos.ipynb` and `dsert_ir_rgb_rank.ipynb` on the 2026-12-16 ft2clean run (L1, z-scored L1 via `irwm.features.channel_stats`, error videos, RGB-vs-thermal clip ranking).
+- **Results (vehicle):** RGB keeps 85 / 69 / 53 % of oracle AP and thermal 81 / 58 / 43 % at h = 1 / 2 / 3. The night DiD grows +0.06 → +0.11. Thermal's gain over copy-last is lower (18.8 vs 24.1 % at h = 1). Thermal's lower forecast skill is spread over the whole image, not concentrated on the objects.
+- **ft2clean:** its AP on the roll-out has not been analysed yet (D7).
+
+### D5 · KAIST vs DSERT comparison ✓ DONE (2026-12-15)
+- **Notebook:** `notebooks/kaist-dsert/kaist_dsert_compare.ipynb`. It uses one code path for both datasets: matching once, AP by reweighting (checked against `coco_map` on all 42 lists), and 1,000 group resamples.
+- **Repeats:** the paired H2 effect at h = 1 (DiD +0.037 vs +0.038), thermal's lower L1 gain (overall and at night), the night DiD growing with horizon (KAIST; DSERT vehicle), DiD ≈ 0 by day at h = 3, and the opposite trends of L1 and AP.
+- **Does not repeat:** the extra IR loss at AP50 at h = 1.
+- **New observation:** at equal normalised L1, predicted features detect worse than copy-last features (DSERT vehicle).
+- **Verdicts:** Mission → Change log 2026-12-16.
+
+### D6 · Statistics for the DSERT results, together with K6 ☐
+- **Bootstrap as a library function:** move the paired group bootstrap and the reweighted AP, now duplicated across `kaist_wm_rollout_results`, `dsert_wm_rollout` and `kaist_dsert_compare`, into `irwm.eval`, with a test.
+- **Seed check:** train a second seed of `dsert_dinopca_ft2_{rgb,ir}` (or of the head D7 picks) and recompute the oracle gap and the DiD per horizon.
+- **CIs for §4.2:** give the "pred vs copy-last at equal L1" comparison its CIs.
+
+**Done when:** every DSERT claim in Mission carries an interval from the library function, and the seed replicate is reported.
+**Depends on:** D4, D5, K6.
+
+### D7 · One DSERT reader and one exclusion set ☐
+- **One exclusion set:** the notebooks disagree. `dsert_wm_rollout` excludes 1 sequence; the comparison, test-eval and L1 notebooks exclude 3. Fix the 3-sequence set in the data module.
+- **Re-score the roll-out with ft2clean:** the AP analysis of the 2026-12-16 roll-out with the `ft2clean` heads has not been done. Re-score it and decide which heads read the world model. ft2clean matches the KAIST bike rule by construction.
+- **Reference heads:** score the epoch-0 FLIR heads (D2) as a reference.
+
+**Done when:** one set of DSERT world-model numbers exists, with the chosen heads and exclusions, and Mission is updated if any verdict moves.
+**Depends on:** D4.
 
 ---
 
@@ -382,6 +439,9 @@ Generalisation check: apply the best technique to RGB and, if feasible, to anoth
 | R12 | **Aligned FLIR v1 and FLIR v2 annotate differently** (2026-11-13). Their class sets, labelling conventions and resolutions differ, and v1's single annotation per pair is shared by both modalities. Scoring an aligned head on v2 (or the reverse) would mostly measure the label mismatch, with many spurious false positives. **Rule:** no cross-dataset scoring. Compare across datasets only through each one's own person + car AP, and with caution. Still open: whether the shared v1 boxes were drawn on the thermal frame, which could favour IR on objects visible only in thermal (check in F16). | F16, F19 |
 | R13 | **Backbone ablation is encoder-level only.** MAE and the 3072-d DINO features cannot feed DINO-Foresight, so B qualifies H1/H3 (how much detection power the world model's feature space has) but cannot test H2. MAE uses patch 16 at 512×640 to match the 32×40 grid, so its input resolution differs from DINO's 448×560. MAE is also **fine-tuned with detrex's stock ViTDet** while DINO is frozen behind our stem, so DINO-vs-MAE compares two recipes, not just two pretrainings. | F17, F19 |
 | R9 | Double domain gap: the model was trained on Cityscapes (German cities, daytime RGB). FLIR RGB is already out of domain, so the RGB sanity check matters before any IR conclusion is drawn. **K4 (2026-12-10):** on KAIST RGB the forecast passes the check. It beats copy-last (person AP 0.251 vs 0.065; L1 0.661 vs 0.873) and stays below the oracle (0.348). Night RGB, the furthest from Cityscapes, keeps 78 % of its AP, more than day (70 %). | F10, K4 |
-| R14 | **KAIST has little statistical power for comparisons between cameras** (2026-12-10). The test set is 16 videos (11 day, 5 night), and clips within a video are correlated. The real-feature IR − RGB gap overall is +0.038 person AP with a 95 % CI of [−0.002, +0.088]: the ranking between cameras depends on which videos are drawn (by day, real IR ranges from far below RGB in set06 to above it in set07). The paired difference in differences is tight ([+0.021, +0.052]). **Rule:** claims rest on paired contrasts with video-level CIs; night-only claims (5 videos) are stated as such. A second paired video dataset (DSERT-RoLL) is the remedy. | K6 |
-| R15 | **Raw feature error is not comparable across cameras** (2026-12-10). Thermal features change less between frames (copy-last cosine 0.72 vs 0.65), so raw L1 in PCA space is lower for thermal even where its forecast is relatively worse. Compare relative gain over copy-last, or normalise per camera. | K6, F13 |
-| R16 | **One head checkpoint per camera** (2026-12-10). Every KAIST and FLIR result uses a single training seed per head. The paired design cancels most of this for the difference in differences, but not for the real-feature IR − RGB gap. | K6 |
+| R14 | **KAIST has little statistical power for comparisons between cameras** (2026-12-10). The test set is 16 videos (11 day, 5 night), and clips within a video are correlated. The real-feature IR − RGB gap overall is +0.038 person AP with a 95 % CI of [−0.002, +0.088]: the ranking between cameras depends on which videos are drawn (by day, real IR ranges from far below RGB in set06 to above it in set07). The paired difference in differences is tight ([+0.021, +0.052]). **Rule:** claims rest on paired contrasts with video-level CIs; night-only claims (5 videos) are stated as such. A second paired video dataset (DSERT-RoLL) is the remedy. **2026-12-16:** DSERT (55 sequences) reproduces the h = 1 DiD and the growth of the night DiD on vehicle. Its pedestrian class is weaker than KAIST's: ≈ 20 tracks in 10 sequences, with mixed per-sequence signs. | K6, D6 |
+| R15 | **Raw feature error is not comparable across cameras** (2026-12-10). Thermal features change less between frames (copy-last cosine 0.72 vs 0.65), so raw L1 in PCA space is lower for thermal even where its forecast is relatively worse. Compare relative gain over copy-last, or normalise per camera. **2026-12-16:** on DSERT, raw L1 ranks the cameras the other way (thermal 0.684 > RGB 0.617 median at h = 1). Thermal copy-last L1 is about RGB's there. The rule holds on both datasets, while the normalised gain ranks thermal lower on both. Per-channel z-scoring (`irwm.features.channel_stats`) hardly changes the camera comparison on DSERT, because the per-channel stds of the two cameras correlate at 0.993. | K6, F13 |
+| R16 | **One head checkpoint per camera** (2026-12-10). Every KAIST and FLIR result uses a single training seed per head. The paired design cancels most of this for the difference in differences, but not for the real-feature IR − RGB gap. **2026-12-16:** the same holds on DSERT, where the RGB and thermal `ft2` heads were also kept at different epochs (1 vs 5). | K6, D6 |
+| R17 | **DSERT boxes are projected LiDAR cuboids** (2026-12-16). They are looser than hand-drawn boxes, blind to occlusion, identical in both cameras by construction, and annotated only up to 70 m. Strict-IoU AP (AP75, AP .50:.95) partly measures agreement with the projection. On DSERT, a world-model loss seen only at strict IoU cannot be read as blur (representation error) without this caveat. Correct far detections count as background false positives. **Rule:** report AP50 next to AP. Report the 70 m filter (`irwm.eval.ignore`) as a sensitivity only. | D3, K7 |
+| R18 | **DSERT pedestrian is thin** (2026-12-16). The test targets hold ≈ 18 pedestrian and 5 bike physical tracks in about 10 sequences. The pedestrian "kept" shares exceed 100 % and their CIs are very wide. **Rule:** vehicle is the DSERT class to read for power, and pedestrian is read only as a direction next to KAIST person. | D5, D6 |
+| R19 | **DSERT test shares recording sessions with train** (2026-12-16). The roads and parked cars recur, so test AP is optimistic. Thermal also scores much higher on test than on val (mAP50 0.692 vs 0.553), so margins chosen on val do not carry over. The effect is the same for both cameras, so paired contrasts are less affected than absolute AP. | D2, D3 |
