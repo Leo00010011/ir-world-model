@@ -1,0 +1,18 @@
+# @package _global_
+# KAIST-Paired, lwir camera: frozen DINOv2-Reg + Cityscapes PCA (1152-d), augmentation + stronger
+# regularisation (kaist_regime/augreg.yaml), head INITIALISED FROM the FLIR v2 head det_ir (same encoder;
+# person -> person, bike -> cyclist; irwm.detection.pretrained; user, 2026-11-30).
+defaults:
+  - override /kaist_regime: augreg
+modality: thermal
+name: kaist_dinopca_augpt_ir
+encoder:
+  kind: dinopca
+  policy: native           # 448x560, 32x40 tokens
+detector:
+  in_channels: 1152
+  in_proj: null
+pretrained:
+  name: det_ir
+wandb:
+  tags: [kaist, kaist_dinopca_augpt_ir, dinopca, ir, augreg, pretrained]

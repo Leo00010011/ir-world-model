@@ -1,0 +1,25 @@
+# @package _global_
+# KAIST-Paired, lwir camera: kaist_dinopca_aug_ir (augmentation + stronger regularisation,
+# kaist_regime/augreg.yaml, FROM SCRATCH) on a LONGER schedule (user, 2026-12-01): 100 epochs, lr x0.1 from
+# epoch 75 (75 high, 25 low), validation + train_eval every 10 epochs, and cyclists merged into person
+# (one class). Everything else is the 2026-11-30 augreg recipe.
+defaults:
+  - override /kaist_regime: augreg
+modality: thermal
+name: kaist_dinopca_aug100_ir
+encoder:
+  kind: dinopca
+  policy: native           # 448x560, 32x40 tokens
+detector:
+  in_channels: 1152
+  in_proj: null
+  num_classes: 1           # person only
+kaist:
+  merge_cyclist: true      # cyclist boxes are person boxes (user, 2026-12-01)
+optim:
+  lr_drop_epoch: 75        # was 15
+trainer:
+  max_epochs: 100          # was 20
+  check_val_every_n_epoch: 10  # was 2: val + train_eval after epochs 10, 20, ..., 100
+wandb:
+  tags: [kaist, kaist_dinopca_aug100_ir, dinopca, ir, augreg, scratch, ep100]

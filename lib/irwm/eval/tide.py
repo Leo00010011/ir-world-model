@@ -147,17 +147,19 @@ class _Data:
             self.gt[i] = (np.array([r[0] for r in rows], int), np.array([r[1] for r in rows], float).reshape(-1, 4),
                           np.array([r[2] for r in rows], bool))
         d = defaultdict(list)
-        for det in detections:
+        for n, det in enumerate(detections):
             i = int(det["image_id"])
             if i not in known:
                 raise ValueError(f"detection on image_id {i}, which is not in the GT")
-            d[(i, int(det["category_id"]))].append((float(det["score"]), det["bbox"]))
+            d[(i, int(det["category_id"]))].append((float(det["score"]), det["bbox"], n))
         # per (image, class): sorted by score (stable, as COCO) and truncated to max_dets
         self.dt = {}
+        self.dt_index = {}  # position of each kept detection in the input list
         for key, rows in d.items():
             s = np.array([r[0] for r in rows], float)
             o = np.argsort(-s, kind="mergesort")[:max_dets]
             self.dt[key] = (s[o], np.array([rows[k][1] for k in o], float).reshape(-1, 4))
+            self.dt_index[key] = np.array([rows[k][2] for k in o], np.int64)
 
 
 def _evaluate(gt: Mapping[int, tuple], dt: Mapping[tuple, tuple], img_ids, cats, thr):
@@ -193,21 +195,18 @@ def _mean(ap: Mapping[int, float]) -> float:
     return float(np.mean(v)) if v else -1.0
 
 
-# --------------------------------------------------------------------------- TIDE
-def tide(gt: Mapping, detections: Sequence[Mapping], *, pos_thr: float = 0.5, bg_thr: float = 0.1,
-         max_dets: int = 100) -> TideResult:
-    """TIDE on a COCO GT dict and a COCO results list (``image_id``, ``category_id``, ``bbox`` xywh, ``score``)."""
-    data = _Data(gt, detections, max_dets)
-    cats, img_ids = data.cats, data.img_ids
-    base_ap, matches = _evaluate(data.gt, data.dt, img_ids, cats, pos_thr)
+def _classify(data: "_Data", matches: Mapping, pos_thr: float, bg_thr: float):
+    """Give every false positive one TIDE type and find the missed GT.
 
-    # ---- classify every false positive, and record the GT each Cls / Loc error points at
-    errors: list[tuple] = []  # (type, image, class, det index in data.dt[(i, c)], score, target GT index or -1)
-    gt_used = {i: np.zeros(len(data.gt[i][0]), bool) for i in img_ids}
+    Returns ``(errors, gt_used, missed)``: ``errors`` is a list of
+    ``(type, image, class, det index in data.dt[(image, class)], score, target GT index or -1)``,
+    ``gt_used[i]`` flags the GT rows of image ``i`` matched by a TP, ``missed[i]`` the Miss rows.
+    """
+    errors: list[tuple] = []
+    gt_used = {i: np.zeros(len(data.gt[i][0]), bool) for i in data.img_ids}
     for (i, c), (dt_gt, _) in matches.items():
         gt_used[i][dt_gt[dt_gt >= 0]] = True
-    counts_cls = {t: defaultdict(int) for t in ERROR_TYPES}
-    targeted = {i: np.zeros(len(data.gt[i][0]), bool) for i in img_ids}
+    targeted = {i: np.zeros(len(data.gt[i][0]), bool) for i in data.img_ids}
     for (i, c), (s, b) in data.dt.items():
         dt_gt, dt_ig = matches[(i, c)]
         g_lab, g_box, g_crowd = data.gt[i]
@@ -236,8 +235,63 @@ def tide(gt: Mapping, detections: Sequence[Mapping], *, pos_thr: float = 0.5, bg
             if target >= 0:
                 targeted[i][target] = True
             errors.append((kind, i, c, int(d), float(s[d]), target))
-            counts_cls[kind][c] += 1
-    missed = {i: (~gt_used[i]) & (~data.gt[i][2]) & (~targeted[i]) for i in img_ids}
+    missed = {i: (~gt_used[i]) & (~data.gt[i][2]) & (~targeted[i]) for i in data.img_ids}
+    return errors, gt_used, missed
+
+
+def tide_errors(gt: Mapping, detections: Sequence[Mapping], *, pos_thr: float = 0.5, bg_thr: float = 0.1,
+                max_dets: int = 100) -> dict[str, dict[str, np.ndarray]]:
+    """Per-detection and per-GT labels of the TIDE decomposition (the same classification as ``tide``).
+
+    ``detections``: one row per detection kept by the evaluation (top ``max_dets`` per image and class), with
+    ``index`` (position in the input list), ``image_id``, ``category_id``, ``score``, ``bbox`` [N, 4] xywh and ``type``: ``"TP"``, ``"Ignored"``
+    (matched to a crowd region) or an FP type (Cls, Loc, Both, Dupe, Bkg).
+    ``gt``: one row per GT box with ``image_id``, ``category_id``, ``bbox``, ``crowd`` and ``type``:
+    ``"TP"`` (matched), ``"Miss"``, ``"Target"`` (unmatched, but a Cls / Loc error points at it) or
+    ``"Crowd"``.
+    """
+    data = _Data(gt, detections, max_dets)
+    _, matches = _evaluate(data.gt, data.dt, data.img_ids, data.cats, pos_thr)
+    errors, gt_used, missed = _classify(data, matches, pos_thr, bg_thr)
+    kind_of = {(i, c, d): k for k, i, c, d, _, _ in errors}
+    rows = []
+    for (i, c), (s, b) in data.dt.items():
+        dt_gt, dt_ig = matches[(i, c)]
+        for d in range(len(s)):
+            t = "Ignored" if dt_ig[d] else ("TP" if dt_gt[d] >= 0 else kind_of[(i, c, d)])
+            rows.append((i, c, float(s[d]), b[d], t, int(data.dt_index[(i, c)][d])))
+    det_out = {"index": np.array([r[5] for r in rows], np.int64),
+               "image_id": np.array([r[0] for r in rows], np.int64),
+               "category_id": np.array([r[1] for r in rows], np.int64),
+               "score": np.array([r[2] for r in rows], float),
+               "bbox": np.array([r[3] for r in rows], float).reshape(-1, 4),
+               "type": np.array([r[4] for r in rows], dtype=object)}
+    g_rows = []
+    for i in data.img_ids:
+        g_lab, g_box, g_crowd = data.gt[i]
+        for k in range(len(g_lab)):
+            t = ("Crowd" if g_crowd[k] else "TP" if gt_used[i][k] else "Miss" if missed[i][k] else "Target")
+            g_rows.append((i, int(g_lab[k]), g_box[k], bool(g_crowd[k]), t))
+    gt_out = {"image_id": np.array([r[0] for r in g_rows], np.int64),
+              "category_id": np.array([r[1] for r in g_rows], np.int64),
+              "bbox": np.array([r[2] for r in g_rows], float).reshape(-1, 4),
+              "crowd": np.array([r[3] for r in g_rows], bool),
+              "type": np.array([r[4] for r in g_rows], dtype=object)}
+    return {"detections": det_out, "gt": gt_out}
+
+
+# --------------------------------------------------------------------------- TIDE
+def tide(gt: Mapping, detections: Sequence[Mapping], *, pos_thr: float = 0.5, bg_thr: float = 0.1,
+         max_dets: int = 100) -> TideResult:
+    """TIDE on a COCO GT dict and a COCO results list (``image_id``, ``category_id``, ``bbox`` xywh, ``score``)."""
+    data = _Data(gt, detections, max_dets)
+    cats, img_ids = data.cats, data.img_ids
+    base_ap, matches = _evaluate(data.gt, data.dt, img_ids, cats, pos_thr)
+
+    errors, gt_used, missed = _classify(data, matches, pos_thr, bg_thr)
+    counts_cls = {t: defaultdict(int) for t in ERROR_TYPES}
+    for kind, _, c, _, _, _ in errors:
+        counts_cls[kind][c] += 1
     unmatched = {i: (~gt_used[i]) & (~data.gt[i][2]) for i in img_ids}
     for i in img_ids:
         for lab in data.gt[i][0][missed[i]]:

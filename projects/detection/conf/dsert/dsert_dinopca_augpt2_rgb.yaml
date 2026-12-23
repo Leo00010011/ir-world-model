@@ -1,0 +1,22 @@
+# @package _global_
+# DSERT-RoLL, left RGB camera (FLIR BFS, rectified 1920x1200): frozen DINOv2-Reg + Cityscapes PCA (1152-d),
+# bike merged into pedestrian (2 classes: vehicle, pedestrian), augreg regime (dsert_regime/augreg.yaml),
+# head initialised from the FLIR v2 head det_rgb (car -> vehicle, person -> pedestrian) (2026-12-11).
+defaults:
+  - override /dsert_regime: augreg
+modality: rgb
+name: dsert_dinopca_augpt2_rgb
+dsert:
+  merge_bike: true
+encoder:
+  kind: dinopca
+  policy: native           # common-FOV frame 1591x1200 -> 560x448 by the reader; native is then an identity
+detector:
+  num_classes: 2
+  in_channels: 1152
+  in_proj: null
+pretrained:
+  name: det_rgb
+  class_map: [2, 0]        # vehicle <- FLIR car, pedestrian <- FLIR person
+wandb:
+  tags: [dsert, dsert_dinopca_augpt2_rgb, dinopca, rgb, augreg, merged, pretrained]

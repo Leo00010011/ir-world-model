@@ -1,0 +1,31 @@
+# @package _global_
+# DSERT-RoLL, left thermal camera (FLIR A65, rectified 480x384 8-bit): dsert_dinopca_ft2_ir (conservative fine-tune of
+# the FLIR v2 head det_ir, dsert_regime/finetune.yaml) trained and selected WITHOUT the snow
+# sequences whose frames are blank in both cameras (2026-12-15): every Heavy_Snow sequence and Light_Snow +
+# Over_Expose. They teach the head nothing and are suspected of raising false positives. dsert_v1 train / val:
+# Heavy_Snow = 4 train + 1 val sequences; Light_Snow + Over_Expose has none there (1 in test). The test split is
+# unchanged, so test AP compares directly with dsert_dinopca_ft2_ir (score it with the bike-region ignore);
+# val/AP does not (1 fewer val sequence, bikes ignored).
+# Bike boxes are IGNORE regions, not pedestrians (dsert.ignore_bike, 2026-12-15): 12 train / 3 val tracks prove
+# nothing and the riders blurred the pedestrian class. Frames whose only boxes are bikes leave training.
+defaults:
+  - override /dsert_regime: finetune
+modality: thermal
+name: dsert_dinopca_ft2clean_ir
+dsert:
+  ignore_bike: true         # bike = ignore region; 2 classes vehicle / pedestrian (merge_bike stays false)
+  exclude_conditions:
+    - {weather: Heavy_Snow}                       # every light
+    - {weather: Light_Snow, light: Over_Expose}
+encoder:
+  kind: dinopca
+  policy: native           # common-FOV frame 467x354 -> 560x448 by the reader; native is then an identity
+detector:
+  num_classes: 2
+  in_channels: 1152
+  in_proj: null
+pretrained:
+  name: det_ir
+  class_map: [2, 0]        # vehicle <- FLIR car, pedestrian <- FLIR person
+wandb:
+  tags: [dsert, dsert_dinopca_ft2clean_ir, dinopca, ir, finetune, pretrained, nosnow, ignorebike]

@@ -1,0 +1,3 @@
+# @package _global_
+# The 2026-11-27 KAIST recipe as train_kaist.yaml defines it: flip only, wd 1e-4, the full F7 head
+# (6+6 layers, 900 queries, no dropout). Nothing to change.

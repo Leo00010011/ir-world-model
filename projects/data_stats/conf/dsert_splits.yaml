@@ -1,0 +1,14 @@
+# DSERT-RoLL split set dsert_v1 + per-split / per-modality counts (2026-12-10). Reads only label.pkl files.
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: data_stats
+
+root: ${oc.env:IRWM_DATA_ROOT}/dsert-roll   # read-only
+install: false            # writes lib/irwm/data/dsert_splits/dsert_v1.json; refuses to overwrite a different file
+fov: common               # common | full: the field of view the counts are computed under

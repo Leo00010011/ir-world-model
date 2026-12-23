@@ -1,0 +1,15 @@
+# @package _global_
+# Conservative fine-tune of a FLIR v2 head (2026-12-11), for dsert_dinopca_ft2_*: keep what FLIR learned instead of
+# overwriting it. Against augreg (used by augpt2, which cuts the FLIR head to 3 encoder layers / 300 queries, adds
+# dropout and trains it at full lr with wd 0.05):
+#   - the FLIR architecture unchanged (6+6 layers, 900 queries, no dropout: no detector.overrides), so every tensor
+#     but the class rows is copied exactly and the head starts as det_rgb / det_ir
+#   - lr 2e-5 (1/5 of FLIR's 1e-4), still x0.1 from epoch 15
+#   - wd 1e-4 (FLIR's): AdamW decays toward 0, not toward the FLIR weights, so a strong decay erodes the start
+#   - augmentation on, as in augreg (photometric + scale jitter / crop / pad)
+data:
+  augment:
+    enabled: true
+optim:
+  lr: 2.0e-5
+  weight_decay: 1.0e-4

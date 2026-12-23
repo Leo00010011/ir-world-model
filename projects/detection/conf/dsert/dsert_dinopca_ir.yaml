@@ -1,0 +1,13 @@
+# @package _global_
+# DSERT-RoLL, left thermal camera (FLIR A65, rectified 480x384 8-bit): frozen DINOv2-Reg + Cityscapes PCA
+# (1152-d), = the det_rgb/det_ir encoder. KAIST baseline recipe (train_dsert.yaml), vehicle / pedestrian / bike.
+modality: thermal
+name: dsert_dinopca_ir
+encoder:
+  kind: dinopca
+  policy: native           # common-FOV frame 467x354 -> 560x448 by the reader; native is then an identity
+detector:
+  in_channels: 1152
+  in_proj: null
+wandb:
+  tags: [dsert, dsert_dinopca_ir, dinopca, ir, baseline]

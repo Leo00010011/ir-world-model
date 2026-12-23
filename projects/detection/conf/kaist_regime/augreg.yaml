@@ -1,0 +1,18 @@
+# @package _global_
+# Augmentation + stronger regularisation (user, 2026-11-30), against the memorisation of the 2026-11-27
+# heads (train-subset AP 0.82 vs val 0.21-0.24). Used by kaist_dinopca_aug_* and kaist_dinopca_augpt_*,
+# so the two differ ONLY in their initial weights.
+data:
+  augment:
+    enabled: true          # photometric + scale jitter / crop / pad (values: data.augment in train_kaist.yaml)
+optim:
+  weight_decay: 0.05       # was 1e-4 (norm layers stay at 0)
+detector:
+  overrides:               # dotted keys of detrex's dino_vitdet model config
+    num_queries: 300                       # was 900; KAIST frames hold a few pedestrians
+    transformer.encoder.num_layers: 3      # was 6; the decoder keeps its 6 layers
+    transformer.encoder.attn_dropout: 0.1  # was 0.0 (detrex's DINO default)
+    transformer.encoder.ffn_dropout: 0.1
+    transformer.decoder.attn_dropout: 0.1
+    transformer.decoder.ffn_dropout: 0.1
+  # stem_dim stays 768 so the FLIR v2 heads load into the augpt heads unchanged

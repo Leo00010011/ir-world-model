@@ -1,0 +1,31 @@
+# Multi-step DINO-Foresight roll-outs on KAIST condition-D clips (user, 2026-12-03): horizons 2 and 3 forecast the
+# same annotated target as wm_kaist (horizon 1, reused) from a context that starts h-1 steps earlier, feeding each
+# forecast back as the newest context frame. L1 maps (pred / copy-last vs real) and the frozen KAIST heads'
+# detections on real / predicted / copy-last features of the target, per horizon. No scoring here.
+# Launcher: slurm/wm_kaist_rollout.sh (stages <clip_set>_back<max(horizons)-1>_frames.txt + KAIST-Paired test labels):
+#   bash slurm/wm_kaist_rollout.sh ctcomp3
+# Outputs are write-once: a rerun stops before loading anything unless overwrite=true.
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: worldmodel
+
+clip_set: kaist_test_D_s4_c4f1   # the wm_kaist clip set; clips too close to their video's start are skipped
+horizons: [2, 3]                 # forecast steps to the target (>= 2; horizon 1 = wm_kaist.py)
+heads:                           # camera -> frozen KAIST heads run on that camera's features (all share one encoder)
+  rgb: [kaist_dinopca_aug_rgb]
+  thermal: [kaist_dinopca_aug_ir]
+variants: [real, pred, copy_last]  # copy_last = newest real context frame, T - h*stride
+batch_size: 8              # clips per batch (x6 frames encoded); no output depends on it beyond fp16 noise
+num_workers: ${cluster.num_workers}
+device: cuda
+wm_autocast: true          # DINO-Foresight under fp16 autocast, as wm_kaist
+msda: cuda                 # detrex deformable attention: cuda (compiled op, cluster) | auto | pytorch
+overwrite: false
+log_every: 20              # progress line every N batches (0: off)
+max_clips: null            # smoke runs only: first N clips of the set (before skipping), under <clip_set>-first<N>/

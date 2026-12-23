@@ -61,7 +61,10 @@ ir-world-model/
 │   ├── DINO-Foresight/         # git submodule (Sta8is/DINO-Foresight), pinned commit, NOT modified in place
 │   └── detrex/                 # git submodule (IDEA-Research/detrex @ e244e6c, nested detectron2 @ 70f4543), NOT modified; installed editable (F7)
 ├── slurm/                      # sbatch templates shared by all projects
-├── notebooks/                  # analysis only; never imported by code
+├── notebooks/                  # analysis only; never imported by code; one subfolder per Roadmap phase
+│   ├── phase1_data_features/   # F2 dataset stats, F4 encoder
+│   ├── phase2_flir_v2_detection/  # F7 benchmarks, F8 training, F15 transfer + test-set follow-ups
+│   └── phase2b_aligned_flir/   # F16–F19 aligned FLIR v1 and backbone ablation
 └── tests/                      # pytest, one file per feature: tests/test_<feature>.py
 ```
 
@@ -70,7 +73,7 @@ Rules:
 - A project folder may later get its own `spec/`-style constitution once it grows large enough.
 - **Hydra wiring:** shared config groups live in `lib/irwm/conf/`. A project's primary config uses `defaults: [irwm_base, _self_]` and `hydra.searchpath: ["pkg://irwm.conf"]`, and sets `project: <folder name>`. Every entry point calls `irwm.utils.paths.load_env()` at import time, before `@hydra.main`. `run_name` comes from the cluster group (a timestamp locally, `slurm-<job id>` on SLURM, which is stable across requeues). Checkpoints go to `${paths.ckpt_root}/<project>/${run_name}/`, with the trainer's `default_root_dir` set to that dir, and training resumes with `resume_ckpt_path()`.
 - **Reference-only deps:** `pytorch_lightning`, `timm`, `einops` and `scikit-learn==1.5.2` are needed only to run DINO-Foresight's own code. They live in the optional extra `irwm[reference]` (used by `projects/dinof_audit`) and are imported lazily, so `lib/irwm` imports without them. A test enforces that there are no module-level imports.
-- **Notebooks** (`notebooks/`) need the root dependency group `notebook` (`ipykernel`, `matplotlib`): `uv sync --group notebook`. A plain `uv sync` removes it again. Notebooks read results from `$IRWM_OUTPUT_ROOT` through `irwm.utils.paths`, never from hard-coded paths.
+- **Notebooks** (`notebooks/<phase>/`, a new phase gets a new subfolder, e.g. `phase3_world_model/`) need the root dependency group `notebook` (`ipykernel`, `matplotlib`): `uv sync --group notebook`. A plain `uv sync` removes it again. Notebooks read results from `$IRWM_OUTPUT_ROOT` through `irwm.utils.paths`, never from hard-coded paths.
 - **Dependencies:** deps shared by all projects (torch, lightning, hydra, wandb, …) are declared in `lib/pyproject.toml`. Each feature adds its own deps there, or to its project's `pyproject.toml` if only that project needs them.
 - `lib/irwm` must never import from `projects/`.
 - Third-party code is used only through an adapter: DINO-Foresight in `irwm/worldmodel/`, detrex in `irwm/detection/detrex_adapter.py` (configs loaded with `LazyConfig` from the submodule, never copied). We do not patch the submodule. If a change is unavoidable, it is kept as a patch file with its reason recorded in the spec.
@@ -110,7 +113,8 @@ These backbones feed detectors only, never the world model. §3.1 stays the worl
 - Temporal protocol: training sampled a random step of 2–4 frames at 17 Hz (0.118–0.235 s); evaluation uses a fixed step of 3 (≈ **0.176 s**) *(F1)*. For FLIR at 30 FPS we use **stride 5 (0.167 s)**, inside the training range *(F1)*. The 30 FPS comes from the FLIR README and cannot be verified, because the test split has no per-frame timestamps *(F3)*. Longer horizons come from an **autoregressive rollout in PCA space**: the prediction overwrites the masked last slot, then the window shifts by one *(F1)*. Short-term = 1 step, mid-term = 3 steps; we evaluate up to 6 steps.
 - Inference precision: **fp16 autocast**, as in the reference `16-mixed` (SmoothL1 changes by 0.01 %). Equivalence tests run in fp32, where the reference is reproduced exactly *(F1)*.
 - Positional embeddings are factorised tables (time, height, width). A token grid other than 32×64 is supported by loading with `high_res_adapt=True`, which bilinearly interpolates the height/width tables *(F1)*.
-- The adapter exposes `rollout(context_feats[4, H', W', 1152], n_steps) -> [n_steps, H', W', 1152]`.
+- The adapter exposes `rollout(context_feats[4, H', W', 1152], n_steps) -> [n_steps, H', W', 1152]` (planned, F10). **Built so far** *(K4, 2026-12-02)*: `irwm.worldmodel.foresight.predict_next`, one step on a `[B, 5, H', W', 1152]` window whose last slot is fully masked, equal to `reference.one_step`. The KAIST rollout job chains it autoregressively.
+- **KAIST temporal protocol** *(K3)*: 20 Hz video, **stride 4 (0.20 s)**, inside the 0.118–0.235 s training range; 4 context frames + 1 target.
 - **Licences:** DINO-Foresight code is MIT and DINOv2 is Apache-2.0. The released weights are MIT (HF model card) *(F1)*. Research use only; do not redistribute weights.
 
 ### 3.4 Canonical label space *(F2)*
@@ -145,6 +149,33 @@ align/
 └── AnnotatedImages/                         # boxes drawn on the images; not used
 ```
 
+**KAIST-Paired** (*2026-11-25*, read by K1; images: KAIST multispectral, Hwang et al., CVPR 2015; labels: KAIST-Paired, Zhang et al., ICCV 2019), under `$IRWM_DATA_ROOT`, read-only. 41 videos, 20 Hz, aligned visible + LWIR cameras, 640×512 (5:4, so `native` keeps the whole frame):
+```
+kaist-cvpr15/images/setXX/VYYY/{visible,lwir}/I#####.jpg   # lwir stored as 3 channels, read as L
+kaist-cvpr15/imageSets/{train-all-04,test-all-20}.txt      # "setXX/VYYY/I#####" per line
+kaist-paired/annotations/setXX/VYYY/{visible,lwir}/I#####.txt   # bbGt v3, one file per camera
+```
+Label space person / cyclist (COCO ids 1 / 2; `merge_cyclist=True` gives person only). `people`, `person?` and `unpaired` are ignore regions (crowd GT, F2 rule). Paired test labels exist only on frames ≡ 19 (mod 20). Splits by whole set (`irwm.data.kaist.SPLIT_SETS`): train set00/01/03/04, val set02/05, test set06–11. `image_id = set·10⁷ + video·10⁵ + frame`, identical for both cameras. World-model clip sets live in `lib/irwm/data/clip_sets/kaist_test_*.json` with a `_frames.txt` list that `slurm/stage_data.sh` reads to stage only the frames needed (`IRWM_STAGE_DATASETS="kaist-cvpr15 kaist-paired"`). Details in `irwm.data.kaist` and `irwm.data.kaist_clips`.
+
+**CMHT Autonomous Dataset** (*2026-12-07*; Zhang et al., Data in Brief 2025; Voxel51 MCAP repackaging), raw under `$IRWM_DATA_ROOT/cmht-autonomous-driving/data/<drive>.mcap` (read-only, 58 GB, 4 drives: `dusk_clear_0`, `night_rain_{0,1,2}`). Thermal FLIR A65 640×512 `mono8` and RGB Logitech Brio 1280×720 `bgr8`, both ≈ 10 Hz (LiDAR-triggered), with 2D boxes projected from the 3D LiDAR labels (`/Labels_2D_ir`, `/Labels_2D_front`). Frames are extracted once (`projects/data_stats/extract_cmht.py`) to the cache, lossless:
+```
+$IRWM_CACHE_ROOT/cmht/frames/<drive>/
+├── index.json                      # every frame's log time, empty-image log times, every 2D label
+└── {rgb,thermal}/<frame:06d>.png   # every non-empty image, labelled or not (≈ 12 GB in total)
+```
+Label space car / van / truck (*revised 2026-12-07, user*: one class per source class, to study how the heads separate the three vehicle types). LongVehicle, Bus, Pedestrian, BicycleRider and BabyCart are ignore regions (crowd in scoring, not loss targets; train frames with only those are dropped), FireHydrant is background. Test has almost no trucks (RGB 17, thermal 0), so truck AP is read on val. The first mapping (car = Car+Van+LongVehicle, truck, bus, pedestrian) was replaced before any head was trained. The cluster reads a node-local copy staged by `slurm/stage_data.sh` (`cmht-frames`, exports `IRWM_CMHT_FRAMES_ROOT`). Splits are time windows per drive (15 s trims, 70/10/20 with 30 s gaps; `night_rain_2` train only), committed in `lib/irwm/data/cmht_splits/cmht_v1.json`. Details in `irwm.data.cmht`.
+
+**DSERT-RoLL** (*2026-12-10*; Cho, Kang, Jeong et al., CVPR 2026; HF `jeongyh98/DSERT-RoLL`, CC-BY-4.0), under `$IRWM_DATA_ROOT/dsert-roll/` (read-only, 14 GB: left RGB + left thermal + labels; notes in `notebooks/dsert/DSERT_DATASET.md`). 190 clips at 10 Hz, every frame labelled; RGB 1920×1200, thermal 480×384 8-bit tone-mapped (3 identical channels). Boxes are the 3D LiDAR cuboids projected into each camera, so both cameras label the same objects (same track ids). Read straight from `label.pkl` with an allow-list unpickler (no extraction step).
+```
+dsert-roll/
+├── split/{train,val}.txt                                # official, sequence level
+└── <Weather>/<YYYY_MM_DD_hh_mm_ss>/
+    ├── label.pkl                                        # {"meta", "info": [per frame]}, 2D boxes [x, y, w, h]
+    ├── rectified_crop_RGB_L/NNNN.jpg
+    └── rectified_THERMAL_L/NNNN.png
+```
+Label space vehicle / pedestrian / bike (no ignore regions). **Common field of view** (default `fov=common`): the reader crops RGB to x 259..1850 and thermal to x 7..474, y 15..369 (the region both cameras see under all 3 calibration sets, `derive_common_fov_crops`) and resamples both to 560×448, so the `native` policy is an identity and both heads see the same scene at the same object scale (identical visible objects in 99.6 % of frames; uncropped 95.5 %). Splits `dsert_v1` (`lib/irwm/data/dsert_splits/`): test = official val (58 sequences), val = 20 sequences carved from official train by sequence, stratified by weather × light, train = 112. `image_id = seq_no·1000 + frame_idx`, the same instant in both cameras. The cluster reads a node-local copy staged by `slurm/stage_data.sh` (`dsert-roll`, `IRWM_STAGE_DSERT_MODALITIES`). Details in `irwm.data.dsert`.
+
 ### 4.2 Feature cache (HDF5)
 Location: `$IRWM_CACHE_ROOT/features/<encoder_tag>/<modality>/<split>.h5`, where `encoder_tag = dinov2_vitb14reg_448x896_l3-6-9-12_pca1152` (`irwm.features.encoder.encoder_tag(policy)`: `…_448x896crop_…` for `crop`, `…_448x560_…` for `native`).
 
@@ -169,7 +200,9 @@ Location: `$IRWM_CACHE_ROOT/predictions/<wm_tag>/<modality>/<clip_set>.h5`, with
 - **Saved detections of the frozen heads** *(F15)*: `$IRWM_OUTPUT_ROOT/detection/detections/<encoder_tag>/<head>/<modality>_<split>.json.gz`. Every frame holds exactly 300 boxes (DINO top-k), ≈ 15–19 MB per file.
   - Contents: gzipped JSON with the COCO results list (all ≤ 300 boxes per frame, FLIR px), the head and encoder provenance, and per-image `video_id`/`frame_index` plus the split's `video_tags`.
   - Write-once: an existing file is replaced only with `overwrite=true`.
+  - DSERT-RoLL test files *(2026-12-14, `infer_dsert.py` / `slurm/infer_dsert.sh`, one job per head)*: boxes in the common-FOV 560×448 frame px, and every `images` entry also carries `sequence`, `weather`, `light`, `frame_idx` (`DsertSplit.detection_image_fields`) for per-condition scoring offline.
   - Written and read only through `irwm.detection.inference` (`save_detections` / `load_detections`). Consumers re-score with `coco_map` instead of running inference again.
+- **KAIST world-model outputs** *(K4, K5)*: `$IRWM_OUTPUT_ROOT/worldmodel/kaist/<clip_set>/<wm_tag>/<encoder_tag>/`, with `<camera>_l1maps.npz` (per-clip L1 / SmoothL1 / cosine and 32×40 L1 maps of pred and copy-last against real), `detections/<head>/<camera>_<variant>.json.gz` (variant `real` / `pred` / `copy_last`, same format as above) and `wm_kaist.json` (provenance, GPU, timing). Multi-step runs go under `rollout/h<h>/` with the same keys. Write-once. Predicted features are not cached (§4.3 is still the plan for FLIR); detections and L1 maps are enough to re-score.
 
 ## 5. SLURM rules
 - Every entry point runs headless, takes no interactive input, and is fully described by its Hydra config.
@@ -217,7 +250,7 @@ Updated by every feature when it is marked done. Status: ☐ planned · ◐ in p
 | Canonical label space (6 classes, ignore rule, 640×512-normalised size buckets) | `lib/irwm/data/classes.py` | F2 | ✓ |
 | Shared Hydra group `flir` (`flir.root`) | `lib/irwm/conf/flir/default.yaml` | F2 | ✓ |
 | Dataset statistics (`compute_stats`, `render_markdown`, `COCO80_NAME`) + entry point | `lib/irwm/data/stats.py`, `projects/data_stats/` | F2 | ✓ (ctdesk236) |
-| Stats notebook | `notebooks/flir_stats.ipynb` | F2 | ✓ |
+| Stats notebook | `notebooks/phase1_data_features/flir_stats.ipynb` | F2 | ✓ |
 | Video clip index: `ClipIndex`, `Clip`, `check_pairing`, `find_segments`, `build_clip_index`, `dump_clip_index`/`write_clip_index` (never overwrites a differing file), `summarise` | `lib/irwm/data/clips.py` | F3 | ✓ |
 | Committed clip set `flir_test_fs5_c4f6_cs10` (330 clips, 304 evaluable; shared RGB/thermal rows) + builder entry point | `lib/irwm/data/clip_sets/`, `projects/clip_index/` | F3 | ✓ (ctdesk236) |
 | Preprocessing: `Preprocess`, `ResizeGeometry`, `POLICY_SIZE` (stretch/crop/native centre crops, thermal 1→3, ImageNet norm, box mapping) | `lib/irwm/features/preprocess.py` | F4 | ✓ |
@@ -225,13 +258,13 @@ Updated by every feature when it is marked done. Status: ☐ planned · ◐ in p
 | Shared Hydra group `encoder` (`policy` default `native` since 2026-10-25, `precision`, `hub_version`, `attention` default `plain`, F8; detection training sets `sdpa`) | `lib/irwm/conf/encoder/default.yaml` | F4, F8 | ✓ |
 | Shared reference helpers `one_step`, `pca_metrics` (moved from the audit) | `lib/irwm/worldmodel/reference.py` | F4 | ✓ |
 | Feature-extraction project: `r5_probe.py` (R5 FLIR probe), `throughput.py` (GPU-only, fidelity, end-to-end and loader-only; `attentions` plain/SDPA, F7) | `projects/feature_extraction/` | F4, F7 | ✓ (hpc-gpu5, L4) |
-| Encoder/R5 results notebook | `notebooks/encoder_r5_results.ipynb` | F4 | ✓ |
+| Encoder/R5 results notebook | `notebooks/phase1_data_features/encoder_r5_results.ipynb` | F4 | ✓ |
 | HDF5 feature cache | `lib/irwm/features/cache.py` | F5 | ☐ |
 | detrex submodule @ `e244e6c` (+ detectron2 @ `70f4543`), editable, compiled CUDA ops | `third_party/detrex` | F7 | ✓ (ctcomp3 CUDA build) |
 | DINO-DETR head: `detrex_adapter` (`detrex_root`, `ensure_detrex_projects`, `load_dino_vitdet_config`, `cuda_ops_available`), `FeatureStem`, `FeatureDINO`, `build_dino_config`, `DINODetector` | `lib/irwm/detection/` | F7 | ✓ (6/6 GPU tests, overfit, L4) |
 | Shared Hydra group `detector` (`in_channels`, `stem_dim`, `num_classes`, `overrides`) | `lib/irwm/conf/detector/default.yaml` | F7 | ✓ |
 | Detection project: `head_bench.py` (train/infer cost; `msda` = `cuda` or `pytorch`) | `projects/detection/` | F7 | ✓ (hpc-gpu6, L4) |
-| Performance benchmarks notebook (SDPA, staging, MSDA) | `notebooks/bench_short_runs.ipynb` | F7 | ✓ |
+| Performance benchmarks notebook (SDPA, staging, MSDA) | `notebooks/phase2_flir_v2_detection/bench_short_runs.ipynb` | F7 | ✓ |
 | Detection data: `FlirDetectionDataset` (encoder-frame boxes, hflip, empty filter), `collate_detection`, `first_nonempty_ids`, `FlirDetectionDataModule` (`val_gt`); `Preprocess.geometry` | `lib/irwm/data/detection.py`, `lib/irwm/features/preprocess.py` | F8 | ✓ |
 | Val mAP: `to_flir_detections` (encoder frame → FLIR pixels, COCO ids), `coco_map` (pycocotools, ignore regions as crowd, per-class AP/AP50) | `lib/irwm/detection/coco_val.py` | F8 | ✓ |
 | `DetectorModule` (frozen on-the-fly encoder, AdamW + `MultiStepLR`, encoder stripped from checkpoints, non-finite guard, `perf/*` timing) | `lib/irwm/detection/lightning.py` | F8 | ✓ (L4, 2 × 50 epochs) |
@@ -248,9 +281,29 @@ Updated by every feature when it is marked done. Status: ☐ planned · ◐ in p
 | Frozen-encoder kinds `dinopca`/`dino3072` (`build_frozen_encoder`, `frozen_encoder_from_config`, `encode`, `out_channels`, `tag`; `native640` rejected) + optional learned `FeatureStem.in_proj` (3072→1152) | `lib/irwm/features/encoder.py`, `lib/irwm/detection/{stem,detector}.py` | F17 | ✓ (dinopca heads load strictly) |
 | MAE ViTDet: `ViTDetDINO`, `vitdet_from_config`, `load_mae_weights`, `vitdet_param_groups` (layer decay 0.7 / flat ×0.1), pinned MAE weights, `native640` policy, `conf/detector/vitdet_mae.yaml` | `lib/irwm/detection/{vitdet,mae_assets}.py`, `lib/irwm/features/preprocess.py` | F17 | ✓ (GPU step, 1050 Ti) |
 | Label-space-aware scoring (`to_flir_detections(label_to_category_id)`, `coco_map(class_names)`), `AlignedDetectionDataModule`, `DetectorModule` (frozen-encoder or ViTDet mode, GPU recorded), `frozen_vitdet` export/load, frozen names `aligned_*` + `dataset` in meta | `lib/irwm/detection/{coco_val,lightning,frozen,frozen_vitdet}.py`, `lib/irwm/data/detection.py` | F18 | ✓ |
-| Aligned training: `train_aligned.py` (20 ep, drop at 14, val every epoch, smoke mode, auto-export), `conf/aligned/*`, `export.py`; launcher `slurm/train_aligned.sh` (one job per head, `MAE_GRES`, `--dry-run`); `submit.sh` `IRWM_SUBMIT_DRY_RUN` | `projects/detection/`, `slurm/` | F18 | ◐ (local chain ✓; cluster runs pending) |
-| Aligned evaluation: `predict_heads`/`HeadGroup` (encode once per encoder kind), R12 dataset checks, `evaluate_aligned`/`merge_aligned`, Table B renderer; `eval_aligned.py` (`mode=run|merge`), `slurm/eval_aligned.sh` | `lib/irwm/detection/inference.py`, `lib/irwm/eval/aligned_{eval,table}.py`, `projects/detection/` | F19 | ◐ (local chain ✓; cluster run pending) |
+| Aligned training: `train_aligned.py` (20 ep, drop at 14, val every epoch, smoke mode, auto-export), `conf/aligned/*`, `export.py`; launcher `slurm/train_aligned.sh` (one job per head, `MAE_GRES`, `--dry-run`); `submit.sh` `IRWM_SUBMIT_DRY_RUN` | `projects/detection/`, `slurm/` | F18 | ✓ (SLURM 5531172–5531177, 2026-11-16) |
+| Aligned evaluation: `predict_heads`/`HeadGroup` (encode once per encoder kind), R12 dataset checks, `evaluate_aligned`/`merge_aligned`, Table B renderer; `eval_aligned.py` (`mode=run|merge`), `slurm/eval_aligned.sh` | `lib/irwm/detection/inference.py`, `lib/irwm/eval/aligned_{eval,table}.py`, `projects/detection/` | F19 | ✓ (SLURM 5532481–5532482, L4, 2026-11-16) |
 | Phase 2b integration tests (head names, encoder↔head, GT round trip AP = 1 for both policies, train→export→eval chain on GPU) | `tests/test_aligned_integration.py` | F16–F19 | ✓ |
+| KAIST-Paired readers: `KaistSplit`/`KaistRecord` (person / cyclist + ignore regions, `merge_cyclist`, occlusion GT `to_coco_gt(occlusion=...)`, `train_eval_ids`, `subset`, `time_of_day`) | `lib/irwm/data/kaist.py`, `tests/test_kaist.py` | K1 | ✓ |
+| `KaistDetectionDataModule` (empty-frame negative sampling `empty_ratio`, train-eval subset, occlusion and empty-frame metrics) + training augmentation (`irwm.data.augment`) | `lib/irwm/data/detection.py`, `lib/irwm/data/augment.py` | K2 | ✓ |
+| KAIST training: `train_kaist.py` (20 ep, ×0.1 from epoch 15, val every 2), `conf/train_kaist.yaml`, `conf/kaist/*`, `conf/kaist_regime/augreg.yaml`; frozen heads `kaist_dinopca[_aug|_augpt|_aug100|_augpt100]_{rgb,ir}` (dataset `kaist`; reference heads `kaist_dinopca_aug_{rgb,ir}`); launchers `slurm/train_kaist.sh`, `slurm/train_kaist_augreg.sh` | `projects/detection/`, `lib/irwm/detection/frozen.py`, `slurm/` | K2 | ✓ (L4 / V100S, 2026-11-27 to 11-30) |
+| KAIST test inference (`infer_kaist.py`, `conf/infer_kaist.yaml`, `slurm/infer_kaist.sh`; detections only, scored locally) | `projects/detection/` | K2 | ✓ |
+| KAIST clip sets: `KaistClipSet`/`KaistClip` (condition D, max-disjoint packing), committed `kaist_test_D_s4_c4f1` (1,400 clips) + `_frames.txt` / `_back2_frames.txt` staging lists | `lib/irwm/data/kaist_clips.py`, `lib/irwm/data/clip_sets/` | K3 | ✓ |
+| One-step DINO-Foresight adapter `predict_next` (zero-shot `dinof_highres`, 32×40 interpolated positions, fp16) | `lib/irwm/worldmodel/foresight.py` | K4 (part of F10) | ✓ |
+| KAIST world-model jobs: `wm_kaist.py` (real / pred / copy-last, L1 maps, detections), `wm_kaist_rollout.py` (h = 2, 3), configs, `slurm/wm_kaist{,_rollout}.sh` | `projects/detection/`, `tests/test_wm_kaist{,_rollout}.py`, `slurm/` | K4, K5 | ✓ K4 (job 5541135, V100S); ✓ K5 (job 5542479, analysed in `kaist_wm_rollout_results.ipynb`) |
+| TIDE error analysis (`tide`, `_evaluate`, per-class ΔAP50, matches `coco_map`) | `lib/irwm/eval/tide.py`, `tests/test_tide.py` | F19, K4 | ✓ |
+| Video-level bootstrap for paired contrasts (difference in differences, fraction of AP kept); exists only inside notebooks so far | `lib/irwm/eval/` | K6, D6 | ☐ |
+| CMHT readers: `CmhtSplit`/`CmhtRecord`/`CmhtImageDataset` (car / van / truck + ignore regions, revised 2026-12-07; time-window splits, `to_coco_gt`, `train_eval_ids`, `load_index`/`frame_times`); committed split set `cmht_v1` | `lib/irwm/data/cmht.py`, `lib/irwm/data/cmht_splits/` | CMHT | ✓ (ctdesk236, 2026-12-07) |
+| CMHT extraction (MCAP → PNG + `index.json`, resumable, empty images skipped) + entry point; needs `mcap`, `mcap-ros2-support` | `lib/irwm/data/cmht_extract.py`, `projects/data_stats/extract_cmht.py` | CMHT | ✓ (ctdesk236) |
+| `CmhtDetectionDataModule` (KAIST negative sampling, `drives`, `split_set`) | `lib/irwm/data/detection.py` | CMHT | ✓ |
+| CMHT training: `train_cmht.py` (KAIST baseline recipe: 20 ep, drop at 15, val every 2, flip only; smoke mode, auto-export), `conf/train_cmht.yaml`, `conf/cmht/cmht_dinopca_{rgb,ir}.yaml`; frozen names `cmht_dinopca_{rgb,ir}` (dataset `cmht`); launcher `slurm/train_cmht.sh`; staging entry `cmht-frames` | `projects/detection/`, `lib/irwm/detection/frozen.py`, `slurm/` | CMHT | ◐ (CPU tests + local fake staging ✓; cluster runs pending) |
+| DSERT-RoLL readers: `DsertSplit`/`DsertRecord`/`DsertImageDataset` (safe `label.pkl` loading, common-FOV crop + resample, `fov=common|full`, `to_coco_gt`, `train_eval_ids`), `common_fov`/`derive_common_fov_crops`, committed split set `dsert_v1` + builder `projects/data_stats/dsert_splits.py` | `lib/irwm/data/dsert.py`, `lib/irwm/data/dsert_splits/`, `projects/data_stats/` | DSERT | ✓ (ctdesk236, 2026-12-10; 4 `data` tests on the real download) |
+| `DsertDetectionDataModule` (KAIST negative sampling, `fov`, `train_stride`, `sequences`) | `lib/irwm/data/detection.py` | DSERT | ✓ |
+| DSERT training: `train_dsert.py` (KAIST baseline recipe: 20 ep, drop at 15, val every 2, flip only; smoke mode, auto-export), `conf/train_dsert.yaml`, `conf/dsert/dsert_dinopca[_aug|_aug2|_augpt2]_{rgb,ir}.yaml`, `conf/dsert_regime/{baseline,augreg}.yaml` (augreg = KAIST's, 2026-12-11, against the baseline heads' early overfitting); `dsert.merge_bike` (2026-12-11: bike → pedestrian, 2-class head; `DsertSplit.load(merge_bike=True)`) and `pretrained.*` (FLIR v2 init, class_map `[2, 0]`: car → vehicle, person → pedestrian); world-model reader candidates `dsert_dinopca_aug2_{rgb,ir}` (scratch), `dsert_dinopca_augpt2_{rgb,ir}` (from `det_rgb` / `det_ir`, augreg) and `dsert_dinopca_ft2_{rgb,ir}` (conservative fine-tune of `det_rgb` / `det_ir`, FLIR architecture unchanged, `conf/dsert_regime/finetune.yaml`: lr 2e-5, wd 1e-4); *2026-12-15:* `dsert_dinopca_ft2clean_{rgb,ir}` = ft2 with `dsert.exclude_conditions` (every Heavy_Snow sequence and Light_Snow + Over_Expose dropped from train / val: 108 train / 19 val sequences; test unchanged) and `dsert.ignore_bike` (bike boxes are ignore regions, `iscrowd` in GT, instead of pedestrians); frozen names `dsert_dinopca[_aug|_aug2|_augpt2|_ft2|_ft2clean]_{rgb,ir}` (dataset `dsert`); launchers `slurm/train_dsert.sh` (`--heads aug|aug2|augpt2|ft2|ft2clean|merged`), `slurm/train_dsert_ft2clean.sh`, `slurm/train_dsert_augreg.sh` (`--merged [--init scratch|pretrained|finetune]`); staging entry `dsert-roll` | `projects/detection/`, `lib/irwm/detection/frozen.py`, `slurm/` | DSERT | ✓ (heads trained on the cluster 2026-12-10 to 12-15; `ft2` selected, `dsert_detector_selection.ipynb`) |
+| DSERT test inference (`infer_dsert.py`, `slurm/infer_dsert.sh`; detections only, scored locally) | `projects/detection/`, `tests/test_infer_dsert.py` | D3 | ✓ (jobs 5550845 / 5550846, V100S, 2026-12-14) |
+| DSERT range filter: ground-plane distance of a box (`irwm.data.dsert_range`), ignore masks reproducing `coco_map` (`irwm.eval.ignore.MatchTable`), TIDE on masked lists | `lib/irwm/data/dsert_range.py`, `lib/irwm/eval/{ignore,tide}.py`, `tests/test_dsert_range.py` | D3 | ✓ |
+| DSERT clip sets: `irwm.data.dsert_clips`, committed `dsert_test_s2_c4h3` (936 clips, stride 2 at 10 Hz, h = 1–3 on the same target) | `lib/irwm/data/dsert_clips.py`, `lib/irwm/data/clip_sets/` | D4 | ✓ |
+| DSERT world-model job: `wm_dsert_rollout.py` (real / pred / copy-last for h = 1–3, L1 maps, per-channel feature statistics for z-scored L1 via `irwm.features.channel_stats`, detections), `conf/wm_dsert_rollout.yaml`, `slurm/wm_dsert_rollout.sh` | `projects/detection/`, `lib/irwm/features/channel_stats.py`, `tests/test_wm_dsert_rollout.py` | D4 | ✓ (jobs 5550847 / 5550848, A100, 2026-12-14; ft2clean re-run 2026-12-16) |
 | COCO evaluator (6-class AP/AP50 with ignore regions, per-horizon, CIs) | `lib/irwm/eval/` | F6 | ☐ |
 | DINO-Foresight adapter + prediction cache | `lib/irwm/worldmodel/` | F10–F11 | ☐ |
 | Pinned artefacts (HF rev `9174a31e`, DINOv2 hub commits, SHA-256 manifests, `$IRWM_CKPT_ROOT/{dino_foresight,torch_hub}` layout) | `lib/irwm/worldmodel/assets.py` | F1 | ✓ (manifests verified on ctcomp3) |

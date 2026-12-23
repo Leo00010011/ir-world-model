@@ -1,0 +1,13 @@
+# @package _global_
+# CMHT, FLIR A65 thermal camera: frozen DINOv2-Reg + Cityscapes PCA (1152-d), = the det_rgb/det_ir encoder.
+# KAIST baseline recipe (train_cmht.yaml), car / van / truck.
+modality: thermal
+name: cmht_dinopca_ir
+encoder:
+  kind: dinopca
+  policy: native           # 640x512 is already 5:4: no crop, resize to 448x560 (32x40 tokens)
+detector:
+  in_channels: 1152
+  in_proj: null
+wandb:
+  tags: [cmht, cmht_dinopca_ir, dinopca, ir, baseline]
