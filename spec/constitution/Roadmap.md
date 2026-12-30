@@ -399,6 +399,15 @@ DSERT-RoLL pairs the cameras like KAIST: the same 3D objects are projected into 
 **Done when:** one set of DSERT world-model numbers exists, with the chosen heads and exclusions, and Mission is updated if any verdict moves.
 **Depends on:** D4.
 
+### D8 · Box label propagation, a detector-free reading of the forecast ◐ coded 2026-12-30, not run
+- **Why:** detector quality affects the world-model evaluation (`dsert_wm_paired_quality.ipynb`). Here known boxes are moved to the target by feature matching, and no head reads the forecast.
+- **Methods, training-free:** top-k mask propagation (CRW / DINO protocol), template matching, median flow; baseline = the box not moved.
+- **Directions:** last real frame → real(T) (ceiling) and pred(T); real(T) → pred(T) and copy-last. Seeds: GT boxes and the head's saved detections.
+- **Limit:** objects that appear after the source frame are never found, so GT-seeded recall is not a detection rate.
+
+**Done when:** the job has run for both cameras, a method is shown to beat the unmoved box on real features, and the IR − RGB contrast is read with it.
+**Depends on:** D4.
+
 ---
 
 ## Phase 4: Unsupervised adaptation (H4). Draft, to be refined after Phase 3

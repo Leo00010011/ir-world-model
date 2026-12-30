@@ -27,6 +27,8 @@ slurm-*.out
 *.pth
 *.pt
 *.safetensors
+*.zip
+
 
 # Editors / OS
 .vscode/

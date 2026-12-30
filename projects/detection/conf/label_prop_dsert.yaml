@@ -1,0 +1,39 @@
+# Box label propagation on DSERT-RoLL world-model clips (user, 2026-12-30): move known boxes from the last real frame
+# (or from the target frame itself) onto real / predicted / copy-last features by feature matching, no detector head.
+#   bash slurm/label_prop_dsert.sh ctcomp3
+#   bash slurm/label_prop_dsert.sh ctcomp3 --cameras thermal -- max_clips=16      # smoke
+defaults:
+  - irwm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://irwm.conf
+
+project: worldmodel
+
+clip_set: dsert_test_s2_c4h3
+cameras: [rgb, thermal]        # the launcher passes one per job
+horizons: [1, 2, 3]
+heads:                         # the encoder is read from their meta; their saved detections are the "det" seeds
+  rgb: dsert_dinopca_ft2_rgb
+  thermal: dsert_dinopca_ft2_ir
+det_tag: null                  # sub-folder of the roll-out run holding those detections (null: ft2; ft2clean: ft2clean)
+seeds: [gt, det]               # gt: annotated boxes; det: boxes the head found on the source frame's real features
+det_min_score: 0.05
+det_max_per_image: 50
+sources: [last, target]        # last: newest real frame T - h*stride; target: T itself (the oracle frame)
+methods: [mask_knn, template, flow]
+propagation:                   # overrides of irwm.features.label_propagation.PropagationConfig
+  search_px: 112.0             # max displacement per axis (8 tokens); the summary reports the share out of reach
+summary_exclude:               # sequences left out of the summary only (Mission: the cameras cannot be compared)
+  - Heavy_Snow/2025_02_12_05_29_33
+  - Heavy_Snow/2025_02_12_07_54_14
+  - Light_Snow/2025_02_12_08_15_05
+batch_size: 8                  # clips per batch (x7 frames encoded)
+num_workers: ${cluster.num_workers}
+device: cuda
+wm_autocast: true
+overwrite: false
+log_every: 10
+max_clips: null                # smoke runs: first N clips, written under <clip_set>-first<N>/
